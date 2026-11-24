@@ -19,6 +19,8 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 - **Layout:** epochs sit side by side; `o` overlays them.
 - **Data:** each epoch averages up to 100 spikes, read from the raw data with phy's current filter.
 
+**Keyboard shortcuts.** EpochWaveformView uses the same keys as WaveformView (`o`, `w`, ctrl+arrows, ...). Qt cannot give two views one key, so the keys go to whichever of the two you clicked in last. WaveformView has them when phy opens.
+
 **EpochTable** (a dock) has one row per (selected unit, epoch), always grouped by unit whatever the ClusterView sort. It shows up to 4 selected units. Columns:
 
 | column | meaning |
