@@ -1,0 +1,197 @@
+"""Tests for epoch_drift.
+
+    python tests/test_epoch_drift.py                  # unit tests only
+    python tests/test_epoch_drift.py --gui KS_DIR      # + offscreen GUI check on a sort
+
+The GUI check opens phy on KS_DIR, exercises the views and the split actions, undoes them,
+and closes without saving. It opens a real phy window (QtWebEngine crashes offscreen). Point it at a COPY of a sort: phy writes its .phy/ cache and
+state.json into the folder it opens. Screenshots go to a temp dir.
+"""
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import epoch_drift as E  # noqa: E402
+
+
+def test_detect_synthetic():
+    d = np.r_[np.zeros(100), np.full(50, -60.0), np.full(80, -78.0)] + np.random.default_rng(0).normal(0, 1, 230)
+    ep = E.detect_epochs(d[:, None], batch_s=2.0, duration=460.0)
+    assert ep == [(0.0, 200.0), (200.0, 300.0), (300.0, 460.0)], ep
+
+
+def test_short_epoch_merged():
+    d = np.r_[np.zeros(100), np.full(10, -30.0), np.full(100, -60.0)]   # 20 s middle epoch
+    ep = E.detect_epochs(d, batch_s=2.0, duration=420.0)
+    assert len(ep) == 2 and ep[0][0] == 0 and ep[-1][1] == 420.0, ep
+
+
+def test_no_steps_one_epoch():
+    assert E.detect_epochs(np.zeros(50), 2.0, 100.0) == [(0.0, 100.0)]
+
+
+def test_tsv_roundtrip_and_override():
+    with tempfile.TemporaryDirectory() as t:
+        E.write_epochs_tsv(Path(t) / "epochs.tsv", [(0, 10.5), (10.5, 30)])
+        ep, src = E.load_epochs(t, duration=30)
+        assert src == "epochs.tsv" and ep == [(0.0, 10.5), (10.5, 30.0)]
+
+
+def test_epoch_stats_match_histogram():
+    rng = np.random.default_rng(1)
+    t = np.sort(rng.uniform(0, 300, 5000))
+    epochs = [(0, 100), (100, 250), (250, 300)]
+    st = E.epoch_stats(t, rng.uniform(5, 15, t.size), rng.normal(1000, 5, t.size), epochs)
+    counts = np.histogram(t, bins=[0, 100, 250, 300])[0]
+    assert [s.n for s in st] == counts.tolist()
+    assert np.allclose([s.fr for s in st], counts / np.array([100, 150, 50]))
+    assert E.epoch_index([300.0], epochs)[0] == 2
+
+
+def test_sc81_ops(ks_dir):
+    ops = np.load(Path(ks_dir) / "ops.npy", allow_pickle=True).item()
+    dur = len(ops["dshift"]) * ops["batch_size"] / ops["fs"]
+    ep, src = E.load_epochs(ks_dir, dur)
+    cuts = [b for _, b in ep[:-1]]
+    print("SC81 epochs:", [(round(a), round(b)) for a, b in ep], src)
+    assert len(cuts) == 2 and abs(cuts[0] - 1630) <= 2 and abs(cuts[1] - 3120) <= 2, cuts
+
+
+def render(bunchs, path, title):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    ch = bunchs[0].channel_ids[:6]
+    fig, axes = plt.subplots(len(ch), 1, figsize=(4, 1.2 * len(ch)), sharex=True)
+    for i, a in enumerate(axes):
+        for e, b in enumerate(bunchs):
+            a.plot(b.data[0, :, i], color=b.color[:3], label=f"e{e}")
+        a.set_ylabel(f"ch {ch[i]}", fontsize=7)
+    axes[0].legend(fontsize=7, ncol=len(bunchs))
+    fig.suptitle(title)
+    fig.savefig(path, dpi=90)
+    plt.close(fig)
+
+
+def gui_check(ks_dir):
+    # Not offscreen: phy's cluster view is a QtWebEngine page, which crashes under Qt's
+    # offscreen platform. A phy window opens for the duration of the check.
+    from phy.apps.template import TemplateController
+    from phy.gui.qt import create_app, run_app  # noqa: F401
+    from phy.gui.qt import QApplication
+    from phylib.io.model import load_model  # noqa: F401
+
+    out = Path(tempfile.mkdtemp(prefix="epoch_drift_"))
+    ks = Path(ks_dir)
+    stamp = {f: (ks / f).stat().st_mtime for f in ("cluster_group.tsv", "spike_clusters.npy")}
+    create_app()
+    from phylib.io.model import load_model as _load
+    c = TemplateController(model=_load(ks / "params.py"), dir_path=ks, plugins=["EpochDriftPlugin"], plugin_dirs=[str(HERE.parent)],
+                           clear_state=True)
+    gui = c.create_gui()
+    gui.show()
+    app = QApplication.instance()
+    for _ in range(50):
+        app.processEvents()
+    import time
+    t0 = time.time()
+    while not (c.supervisor.cluster_view.is_ready() and gui.views[-1] is not None) and time.time() - t0 < 120:
+        app.processEvents()
+    print(f"  cluster view ready={c.supervisor.cluster_view.is_ready()} after {time.time() - t0:.1f}s")
+    assert "fr_e0" in c.cluster_metrics and "fr_minmax" in c.cluster_metrics
+    sup = c.supervisor
+
+    def select(cid, timeout=60):
+        sup.select([cid])
+        t1 = time.time()
+        while sup.selected != [cid] and time.time() - t1 < timeout:
+            app.processEvents()
+        for _ in range(300):        # let the views and the epoch table draw
+            app.processEvents()
+        assert sup.selected == [cid], sup.selected
+    good = [cid for cid in sup.clustering.cluster_ids if sup.cluster_meta.get("group", cid) == "good"]
+    # The good unit with the most lopsided epoch rates, and one present in every epoch.
+    mm = {cid: c.cluster_metrics["fr_minmax"](cid) or 0 for cid in good}
+    lop = min(mm, key=lambda k: mm[k])
+    even = max(mm, key=lambda k: mm[k])
+    print(f"most lopsided good unit {lop}: fr {[c.cluster_metrics[f'fr_e{e}'](lop) for e in range(3)]};"
+          f" most even {even}: fr {[c.cluster_metrics[f'fr_e{e}'](even) for e in range(3)]}")
+    for cid, name in ((lop, "lopsided"), (even, "even")):
+        select(cid)
+        wf = c.epoch_drift.epoch_waveforms(cid)
+        print(f"  unit {cid} wfcorr per epoch: {wf.corr}")
+        assert gui.grab().save(str(out / f"gui_{name}_{cid}.png")), "screenshot failed"
+        # The view's data, as it would draw it: one bunch per epoch, epoch colours, and real
+        # waveforms exactly in the epochs that have spikes. (OpenGL views cannot be grabbed
+        # reliably from a scripted session, so the check is on the data, plus a matplotlib
+        # rendering of the same bunches for eyeballing.)
+        v = next(v for v in gui.views if v.__class__.__name__ == "EpochWaveformView")
+        v.cluster_ids = [cid]
+        bunchs = v.get_clusters_data()
+        n_ep = len(c.epoch_drift.epochs)
+        assert len(bunchs) == n_ep and len({b.color for b in bunchs}) == n_ep
+        st = c.epoch_drift.stats(cid)
+        for e, b in enumerate(bunchs):
+            has = st[e].n >= E.MIN_SPIKES
+            assert (np.abs(b.data).max() > 0) == has, (cid, e, st[e].n)
+        render(bunchs, out / f"EpochWaveformView_{name}_{cid}.png", f"unit {cid}")
+        from phy.gui.widgets import Barrier
+        tab = c.epoch_drift.table
+        b = Barrier()
+        tab.eval_js("table.items.map(i => i.values().id)", b("ids"))
+        b.wait()
+        ids = b.result("ids")[0][0]
+        assert sorted(ids) == [cid * 100 + e for e in range(3)], ids
+        print(f"  epoch table rows for {cid}: {sorted(ids)}")
+        b = Barrier()
+        tab.eval_js("Array.from(document.querySelectorAll('#table tbody tr')).map(r => "
+                    "[r.dataset.ep, getComputedStyle(r.querySelector('td.epoch')).backgroundColor])",
+                    b("css"))
+        b.wait()
+        css = b.result('css')[0][0]
+        print(f"  epoch cell colours: {css}")
+        assert len({bg for _, bg in css}) == len(css) and all(bg != "rgba(0, 0, 0, 0)" for _, bg in css)
+        print(f"  ptp per epoch: {c.epoch_drift.epoch_waveforms(cid).ptp}")
+    views = [v.__class__.__name__ for v in gui.views]
+    assert "EpochWaveformView" in views and "EpochTable" in views, views
+
+    # Split by epoch, then undo.
+    before = set(sup.clustering.cluster_ids)
+    select(even)
+    print("  selected before split:", sup.selected, "| action registered:",
+          "split_by_epoch" in sup.actions._actions_dict)
+    sup.actions.run("split_by_epoch")
+    for _ in range(200):
+        app.processEvents()
+    sup.block()
+    new = set(sup.clustering.cluster_ids) - before
+    assert len(new) == 3 and even not in sup.clustering.cluster_ids, new
+    sup.undo()
+    sup.block()
+    assert set(sup.clustering.cluster_ids) == before
+    print(f"split by epoch: {even} -> {sorted(new)}, undo restored it")
+
+    # Close without saving. The undone split still counts as history, so tell phy there is
+    # nothing to save; otherwise close() opens a modal "Save?" dialog and the check hangs.
+    sup._is_dirty = False
+    gui.close()
+    for f, t in stamp.items():
+        assert (ks / f).stat().st_mtime == t, f"{f} was modified"
+    print("closed without saving; cluster files untouched. screenshots:", out)
+
+
+if __name__ == "__main__":
+    for name, fn in list(globals().items()):
+        if name.startswith("test_") and fn.__code__.co_argcount == 0:
+            fn()
+            print("ok ", name)
+    if "--gui" in sys.argv:
+        ks_dir = sys.argv[sys.argv.index("--gui") + 1]
+        test_sc81_ops(ks_dir)
+        print("ok  test_sc81_ops")
+        gui_check(ks_dir)

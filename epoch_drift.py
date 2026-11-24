@@ -1,0 +1,373 @@
+"""epoch_drift: look at each unit separately in each drift epoch of a Kilosort run.
+
+A long recording sorted as one Kilosort run is often several "epochs" separated by
+probe movements (days, re-insertions, settling). A unit can be clean for most of the
+session and degrade in one epoch, and phy's whole-session views hide that. This plugin
+cuts the session at the steps in Kilosort's own drift estimate (``ops.npy['dshift']``)
+and adds:
+
+* per-epoch columns in the cluster view: ``fr_eK`` (Hz), ``amp_eK`` (median template
+  amplitude), ``dy_eK`` (median spike depth in that epoch minus the unit's whole-session
+  median, um) and ``fr_minmax`` (min/max of the per-epoch rates: sort by it to find units
+  that vanish somewhere);
+* ``EpochWaveformView``: the selected unit's mean waveform in each epoch, coloured by epoch,
+  side by side (``o`` overlays them);
+* ``EpochTable``: one row per (selected unit, epoch), always grouped, with n_spikes, fr,
+  amp, ptp (peak-to-peak of that epoch's mean waveform on the best channel), dy and wfcorr
+  (that epoch's mean waveform correlated with the whole-session mean: shape, not size);
+* Edit-menu actions "Split by epoch" and "Split off epoch K" (undoable with Ctrl+Z).
+
+Epochs come from ``epochs.tsv`` beside the sort if it exists (columns start_s, end_s,
+label), otherwise from drift steps of at least ``STEP_UM``. Nothing is written to the sort
+folder unless you run Edit > "Write epochs.tsv".
+
+Enable in ~/.phy/phy_config.py:
+    c.Plugins.dirs += [r'C:\\Users\\dan\\Documents\\phy_plugins']
+    c.TemplateGUI.plugins = ['EpochDriftPlugin']
+"""
+import csv
+import json
+import logging
+from pathlib import Path
+
+import numpy as np
+
+from phy import IPlugin, connect
+from phy.cluster.views import WaveformView
+from phy.gui.widgets import Table
+from phylib.utils import Bunch
+
+logger = logging.getLogger("phy")
+
+STEP_UM = 10.0          # a drift step at least this big (um, block-averaged) starts a new epoch
+MIN_EPOCH_S = 60.0      # shorter epochs are merged into their neighbour
+N_WAVE = 100            # spikes per epoch averaged in the waveform view
+MIN_SPIKES = 10         # fewer spikes than this in an epoch: drawn flat, wfcorr blank
+# Epoch colours (RGB 0-1): blue, orange, green, red, purple, brown, pink, grey.
+EPOCH_COLORS = np.array([
+    (0.12, 0.47, 0.71), (1.00, 0.50, 0.05), (0.17, 0.63, 0.17), (0.84, 0.15, 0.16),
+    (0.58, 0.40, 0.74), (0.55, 0.34, 0.29), (0.89, 0.47, 0.76), (0.50, 0.50, 0.50)])
+
+
+# --------------------------------------------------------------------------- #
+# Epochs (no phy dependency: testable on their own)
+# --------------------------------------------------------------------------- #
+def detect_epochs(dshift, batch_s, duration, step_um=STEP_UM, min_epoch_s=MIN_EPOCH_S):
+    """Cut [0, duration] at every batch-to-batch jump of the block-averaged drift of at
+    least `step_um`. Returns a list of (start_s, end_s)."""
+    d = np.asarray(dshift, float)
+    d = d.mean(axis=1) if d.ndim == 2 else d
+    jumps = np.abs(np.diff(d))
+    cuts = [(k + 1) * batch_s for k in np.where(jumps >= step_um)[0]]
+    edges = [0.0] + [c for c in cuts if 0 < c < duration] + [float(duration)]
+    # Merge short epochs: drop the interior edge that bounds the shortest too-short epoch.
+    while len(edges) > 2:
+        lens = np.diff(edges)
+        i = int(np.argmin(lens))
+        if lens[i] >= min_epoch_s:
+            break
+        # Remove the edge shared with the shorter neighbour (keep the outer bounds).
+        if i == 0:
+            del edges[1]
+        elif i == len(lens) - 1:
+            del edges[-2]
+        else:
+            del edges[i if lens[i - 1] <= lens[i + 1] else i + 1]
+    return list(zip(edges[:-1], edges[1:]))
+
+
+def read_epochs_tsv(path):
+    with open(path, newline="") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    return [(float(r["start_s"]), float(r["end_s"])) for r in rows]
+
+
+def write_epochs_tsv(path, epochs):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f, delimiter="\t")
+        w.writerow(["start_s", "end_s", "label"])
+        for k, (a, b) in enumerate(epochs):
+            w.writerow([f"{a:.3f}", f"{b:.3f}", f"e{k}"])
+
+
+def load_epochs(dir_path, duration, step_um=STEP_UM):
+    """-> (epochs, source). epochs.tsv if present, else drift steps from ops.npy, else one
+    epoch covering the whole recording."""
+    d = Path(dir_path)
+    if (d / "epochs.tsv").exists():
+        return read_epochs_tsv(d / "epochs.tsv"), "epochs.tsv"
+    if (d / "ops.npy").exists():
+        ops = np.load(d / "ops.npy", allow_pickle=True).item()
+        if "dshift" in ops and ops.get("dshift") is not None:
+            batch_s = float(ops["batch_size"]) / float(ops["fs"])
+            return detect_epochs(ops["dshift"], batch_s, duration, step_um), \
+                f"ops.npy drift steps >= {step_um:g} um"
+    return [(0.0, float(duration))], "no drift estimate: one epoch"
+
+
+def epoch_index(times, epochs):
+    """Epoch number of each time (-1 outside every epoch)."""
+    t = np.asarray(times, float)
+    out = np.full(t.shape, -1, int)
+    for k, (a, b) in enumerate(epochs):
+        out[(t >= a) & (t < b)] = k
+    out[t == epochs[-1][1]] = len(epochs) - 1   # the final sample belongs to the last epoch
+    return out
+
+
+def epoch_stats(times, amps, ys, epochs):
+    """Per-epoch n, rate (Hz), median amplitude, median depth shift (um) for one unit."""
+    k = epoch_index(times, epochs)
+    y0 = float(np.median(ys)) if ys is not None and len(ys) else np.nan
+    out = []
+    for e, (a, b) in enumerate(epochs):
+        m = k == e
+        n = int(m.sum())
+        out.append(Bunch(
+            n=n, fr=n / (b - a) if b > a else np.nan,
+            amp=float(np.median(amps[m])) if n and amps is not None else np.nan,
+            dy=float(np.median(ys[m]) - y0) if n and ys is not None else np.nan))
+    return out
+
+
+def _r(x, nd):
+    return None if x is None or not np.isfinite(x) else round(float(x), nd)
+
+
+# --------------------------------------------------------------------------- #
+# Views
+# --------------------------------------------------------------------------- #
+class EpochWaveformView(WaveformView):
+    """Mean waveform of each selected unit in each drift epoch, coloured by epoch."""
+
+    def __init__(self, epoch_waveforms=None, **kwargs):
+        self._epoch_waveforms = epoch_waveforms
+        super().__init__(waveforms={"mean_waveforms": lambda cid: None},
+                         waveforms_type="mean_waveforms", **kwargs)
+
+    def get_clusters_data(self):
+        bunchs = []
+        for cid in self.cluster_ids:
+            for e, b in enumerate(self._epoch_waveforms(cid).epochs):
+                b = Bunch(b)        # copy: plotting attaches offsets/colours
+                b.color = tuple(EPOCH_COLORS[e % len(EPOCH_COLORS)]) + (1.,)
+                bunchs.append(b)
+        if not bunchs:
+            return
+        # Lay epochs (and units) out side by side on shared channels.
+        from phy.cluster.views.waveform import _get_clu_offsets
+        offsets = _get_clu_offsets(bunchs)
+        n = max(offsets) + 1
+        for i, (b, off) in enumerate(zip(bunchs, offsets)):
+            b.index, b.offset, b.n_clu = i, off, n
+        return bunchs
+
+    def plot(self, **kwargs):
+        self.data_bounds = None         # rescale per selection (empty epochs are flat)
+        super().plot(**kwargs)
+
+
+class EpochTable(Table):
+    """One row per (selected unit, epoch)."""
+    COLUMNS = ["unit", "epoch", "n_spikes", "fr", "amp", "ptp", "dy", "wfcorr"]
+
+    def __init__(self, *args, **kwargs):
+        self._pending = None
+        super().__init__(*args, columns=self.COLUMNS,
+                         value_names=self.COLUMNS + ["id", {"data": ["ep"]}],
+                         data=[], sort=None, title="EpochTable", **kwargs)
+        connect(event="ready", sender=self, func=lambda *a: self._flush(), last=True)
+
+    def _init_table(self, **kwargs):
+        # Epoch colours on the epoch cell, keyed on a data-ep row attribute (a data attribute
+        # cannot share its name with a column). Must be added before the page is built.
+        self.builder.add_style("\n".join(
+            f'#table tr[data-ep="e{k}"] td.epoch {{ background-color: rgb({r * 255:.0f},'
+            f'{g * 255:.0f},{b * 255:.0f}); color: #000 !important; }}'
+            for k, (r, g, b) in enumerate(EPOCH_COLORS)))
+        super()._init_table(**kwargs)
+
+    def show_rows(self, rows):
+        self._pending = rows
+        if self.is_ready():
+            self._flush()
+
+    def _flush(self):
+        # tablejs keys rows on the integer in their first cell, which repeats here (one unit,
+        # several epochs), so its removeAll() leaves rows behind. ListJS's clear() does not.
+        if self._pending is not None:
+            self.eval_js(f"table.clear(); table.add_({json.dumps(self._pending)});")
+            self._pending = None
+
+
+# --------------------------------------------------------------------------- #
+# Plugin
+# --------------------------------------------------------------------------- #
+class EpochDriftPlugin(IPlugin):
+    def attach_to_controller(self, controller):
+        model = controller.model
+        dir_path = Path(controller.dir_path)
+        duration = float(model.duration)
+        epochs, source = load_epochs(dir_path, duration)
+        n_ep = len(epochs)
+        logger.info("epoch_drift: %d epochs from %s: %s", n_ep, source,
+                    ", ".join(f"e{k} {a:.0f}-{b:.0f} s" for k, (a, b) in enumerate(epochs)))
+        self.controller, self.epochs = controller, epochs
+        controller.epoch_drift = self          # for tests and the IPython view
+        times = model.spike_times
+        amps = model.amplitudes
+        pos = getattr(model, "spike_attributes", {}).get("positions")
+        ys = None if pos is None else np.asarray(pos)[:, 1]
+
+        def spikes(cid):
+            return controller.supervisor.clustering.spikes_per_cluster[cid]
+
+        # Cluster ids are never reused by phy (merges/splits make new ids), so caching by id
+        # is safe.
+        stats_cache = {}
+
+        def stats(cid):
+            if cid not in stats_cache:
+                s = spikes(cid)
+                stats_cache[cid] = epoch_stats(
+                    times[s], None if amps is None else amps[s],
+                    None if ys is None else ys[s], epochs)
+            return stats_cache[cid]
+
+        if n_ep > 1:
+            for e in range(n_ep):
+                controller.cluster_metrics[f"fr_e{e}"] = lambda c, e=e: _r(stats(c)[e].fr, 2)
+            for e in range(n_ep):
+                controller.cluster_metrics[f"amp_e{e}"] = lambda c, e=e: _r(stats(c)[e].amp, 1)
+            if ys is not None:
+                for e in range(n_ep):
+                    controller.cluster_metrics[f"dy_e{e}"] = lambda c, e=e: _r(stats(c)[e].dy, 1)
+
+            def fr_minmax(c):
+                fr = [s.fr for s in stats(c)]
+                return _r(min(fr) / max(fr), 3) if max(fr) > 0 else None
+            controller.cluster_metrics["fr_minmax"] = fr_minmax
+
+        # Per-epoch mean waveforms (raw data reads; cached per cluster and filter).
+        wave_cache = {}
+
+        def epoch_waveforms(cid):
+            key = (cid, controller.raw_data_filter.current)
+            if key in wave_cache:
+                return wave_cache[key]
+            s = spikes(cid)
+            k = epoch_index(times[s], epochs)
+            channel_ids = controller.get_best_channels(cid)
+            rng = np.random.default_rng(cid)
+            bunchs, means, ns = [], [], []
+            for e in range(n_ep):
+                se = s[k == e]
+                if len(se) > N_WAVE:
+                    se = np.sort(rng.choice(se, N_WAVE, replace=False))
+                data = None
+                if len(se) >= MIN_SPIKES:
+                    data = model.get_waveforms(se, channel_ids)
+                if data is not None and data.size:
+                    data = data - np.median(data, axis=1)[:, np.newaxis, :]
+                    data = controller.raw_data_filter.apply(data, axis=1)
+                    mean = data.mean(axis=0)
+                else:
+                    mean = None
+                means.append(mean)
+                ns.append(int((k == e).sum()))
+                bunchs.append(Bunch(
+                    data=(np.zeros((1, model.n_samples_waveforms, len(channel_ids)))
+                          if mean is None else mean[np.newaxis]),
+                    channel_ids=channel_ids,
+                    channel_labels=controller._get_channel_labels(channel_ids),
+                    channel_positions=model.channel_positions[channel_ids],
+                    alpha=1.))
+            ok = [i for i, m in enumerate(means) if m is not None]
+            corr = [None] * n_ep
+            # Peak-to-peak of the epoch mean on the unit's best channel (raw data units): the
+            # amplitude change that wfcorr, being scale-free, does not see.
+            ptp = [None if m is None else _r(float(np.ptp(m[:, 0])), 0) for m in means]
+            if len(ok) >= 1:
+                w = np.array([ns[i] for i in ok], float)
+                grand = np.tensordot(w / w.sum(), np.stack([means[i] for i in ok]), axes=1)
+                for i in ok:
+                    corr[i] = _r(np.corrcoef(means[i].ravel(), grand.ravel())[0, 1], 3)
+            out = Bunch(epochs=bunchs, corr=corr, ptp=ptp)
+            wave_cache[key] = out
+            return out
+
+        self.stats, self.epoch_waveforms = stats, epoch_waveforms
+
+        def create_epoch_waveform_view():
+            v = EpochWaveformView(epoch_waveforms=epoch_waveforms,
+                                  sample_rate=model.sample_rate)
+            v.ex_status = f"{n_ep} epochs ({source})"
+            return v
+
+        controller.view_creator["EpochWaveformView"] = create_epoch_waveform_view
+        controller.at_least_one_view("EpochWaveformView")
+
+        def table_rows(cluster_ids):
+            rows = []
+            for cid in cluster_ids[:4]:
+                st, wf = stats(cid), epoch_waveforms(cid)
+                for e, s in enumerate(st):
+                    rows.append(dict(id=cid * 100 + e, unit=int(cid), epoch=f"e{e}", ep=f"e{e}",
+                                     n_spikes=s.n, fr=_r(s.fr, 2), amp=_r(s.amp, 1),
+                                     ptp=wf.ptp[e], dy=_r(s.dy, 1), wfcorr=wf.corr[e]))
+            return rows
+
+        @connect
+        def on_gui_ready(sender, gui):
+            if sender is not controller:
+                return
+            table = EpochTable()
+            gui.add_view(table, position="left")
+            self.table = table
+
+            @connect(sender=controller.supervisor)
+            def on_select(sender, cluster_ids, **kwargs):
+                if cluster_ids:
+                    table.show_rows(table_rows(list(cluster_ids)))
+
+            sup = controller.supervisor
+            sup.actions.separator()
+
+            @sup.actions.add(menu="&Edit", name="split_by_epoch")
+            def split_by_epoch():
+                """Split the selected unit into one cluster per drift epoch."""
+                cids = sup.selected
+                if len(cids) != 1:
+                    logger.warning("Split by epoch: select exactly one cluster.")
+                    return
+                s = spikes(cids[0])
+                k = epoch_index(times[s], epochs)
+                if len(np.unique(k)) < 2:
+                    logger.warning("Split by epoch: all spikes are in one epoch.")
+                    return
+                sup.split(spike_ids=s.astype(np.int64), spike_clusters_rel=k + 1)
+
+            def make_split_off(e):
+                def split_off():
+                    cids = sup.selected
+                    if len(cids) != 1:
+                        logger.warning("Split off epoch: select exactly one cluster.")
+                        return
+                    s = spikes(cids[0])
+                    se = s[epoch_index(times[s], epochs) == e]
+                    if len(se) == 0 or len(se) == len(s):
+                        logger.warning("Split off e%d: nothing to split.", e)
+                        return
+                    sup.split(spike_ids=se.astype(np.int64))
+                split_off.__doc__ = f"Split epoch e{e} of the selected unit off into its own cluster."
+                return split_off
+
+            for e in range(n_ep):
+                sup.actions.add(make_split_off(e), menu="&Edit", name=f"split_off_epoch_e{e}")
+
+            @sup.actions.add(menu="&Edit", name="write_epochs_tsv")
+            def write_epochs():
+                """Write the current epochs to epochs.tsv beside the sort (edit it, then reopen phy)."""
+                p = dir_path / "epochs.tsv"
+                write_epochs_tsv(p, epochs)
+                logger.info("epoch_drift: wrote %s", p)
