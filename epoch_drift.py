@@ -34,6 +34,7 @@ import numpy as np
 
 from phy import IPlugin, connect
 from phy.cluster.views import WaveformView
+from phy.gui.qt import QApplication, Qt
 from phy.gui.widgets import Table
 from phylib.utils import Bunch
 
@@ -137,6 +138,14 @@ def _r(x, nd):
 # --------------------------------------------------------------------------- #
 # Views
 # --------------------------------------------------------------------------- #
+def _inside(widget, ancestor):
+    while widget is not None:
+        if widget is ancestor:
+            return True
+        widget = widget.parentWidget()
+    return False
+
+
 class EpochWaveformView(WaveformView):
     """Mean waveform of each selected unit in each drift epoch, coloured by epoch."""
 
@@ -166,6 +175,35 @@ class EpochWaveformView(WaveformView):
         self.data_bounds = None         # rescale per selection (empty epochs are flat)
         super().plot(**kwargs)
 
+    def attach(self, gui):
+        """Share the waveform keyboard shortcuts with phy's WaveformView by focus.
+
+        phy registers every view's actions on the main window, so this view's `o`, `w`,
+        ctrl+arrows ... would be the same key sequences as WaveformView's. Qt treats two
+        enabled actions with one shortcut as ambiguous and fires neither, which silently
+        broke the keys in *both* views. Instead, only the waveform view that last had focus
+        (click in it) keeps its actions enabled; WaveformView starts with them.
+        Focus is tracked per dock: the canvas itself is a QWindow, not a QWidget.
+        """
+        super().attach(gui)
+        self._gui = gui
+        self.actions.disable()
+        # The OpenGL canvas is a QWindow inside a container widget in the dock; make sure a
+        # click there gives that container keyboard focus.
+        self.dock.widget().setFocusPolicy(Qt.StrongFocus)
+        QApplication.instance().focusChanged.connect(self._on_focus_changed)
+
+    def _on_focus_changed(self, old, new):
+        if self._closed or new is None:
+            return
+        others = [v for v in self._gui.list_views(WaveformView) if v is not self]
+        mine = _inside(new, self.dock)
+        if not mine and not any(_inside(new, getattr(v, "dock", None)) for v in others):
+            return                      # focus went to a table, a menu...: leave as is
+        (self.actions.enable if mine else self.actions.disable)()
+        for v in others:
+            (v.actions.disable if mine else v.actions.enable)()
+
 
 class EpochTable(Table):
     """One row per (selected unit, epoch)."""
@@ -176,7 +214,17 @@ class EpochTable(Table):
         super().__init__(*args, columns=self.COLUMNS,
                          value_names=self.COLUMNS + ["id", {"data": ["ep"]}],
                          data=[], sort=None, title="EpochTable", **kwargs)
-        connect(event="ready", sender=self, func=lambda *a: self._flush(), last=True)
+        connect(event="ready", sender=self, func=lambda *a: self._on_ready(), last=True)
+
+    def _on_ready(self):
+        # tablejs selects a row by looking up the integer in its first cell, which here is
+        # the unit id, not the row id, so a click raised "Cannot read property 'values' of
+        # undefined". Rows are read-only: swallow clicks on the body (header sorting and
+        # the filter box still work).
+        self.eval_js("document.getElementById('table').addEventListener('click', "
+                     "function (e) { if (e.target.closest('tbody')) e.stopPropagation(); }, "
+                     "true);")
+        self._flush()
 
     def _init_table(self, **kwargs):
         # Epoch colours on the epoch cell, keyed on a data-ep row attribute (a data attribute

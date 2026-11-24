@@ -79,6 +79,7 @@ def render(bunchs, path, title):
 
 
 def gui_check(ks_dir):
+    from phy.gui.widgets import Barrier
     # Not offscreen: phy's cluster view is a QtWebEngine page, which crashes under Qt's
     # offscreen platform. A phy window opens for the duration of the check.
     from phy.apps.template import TemplateController
@@ -140,7 +141,6 @@ def gui_check(ks_dir):
             has = st[e].n >= E.MIN_SPIKES
             assert (np.abs(b.data).max() > 0) == has, (cid, e, st[e].n)
         render(bunchs, out / f"EpochWaveformView_{name}_{cid}.png", f"unit {cid}")
-        from phy.gui.widgets import Barrier
         tab = c.epoch_drift.table
         b = Barrier()
         tab.eval_js("table.items.map(i => i.values().id)", b("ids"))
@@ -159,6 +159,41 @@ def gui_check(ks_dir):
         print(f"  ptp per epoch: {c.epoch_drift.epoch_waveforms(cid).ptp}")
     views = [v.__class__.__name__ for v in gui.views]
     assert "EpochWaveformView" in views and "EpochTable" in views, views
+
+    # Clicking a row in the epoch table must not reach tablejs (it raised a JS TypeError).
+    tab = c.epoch_drift.table
+    b = Barrier()
+    tab.eval_js("(function () { var td = document.querySelector('#table tbody td'); "
+                "td.click(); return table.selected().length; })()", b("click"))
+    b.wait()
+    assert b.result("click")[0][0] == 0
+    print("  epoch table: row click swallowed, nothing selected")
+
+    # Keyboard shortcuts: exactly one waveform view owns them, chosen by focus.
+    from phy.cluster.views import WaveformView
+    from PyQt5.QtTest import QTest
+    from phy.gui.qt import Qt
+    ev = next(v for v in gui.views if v.__class__.__name__ == "EpochWaveformView")
+    wv = next(v for v in gui.views if type(v) is WaveformView)
+
+    def enabled(v):
+        return v.actions.get("toggle_waveform_overlap").isEnabled()
+    assert enabled(wv) and not enabled(ev), "WaveformView should own the keys at start"
+    gui.activateWindow()
+    ev.dock.widget().setFocus()
+    for _ in range(50):
+        app.processEvents()
+    assert enabled(ev) and not enabled(wv), "focus on EpochWaveformView should hand it the keys"
+    before = ev.overlap
+    QTest.keyClick(ev.dock.widget(), Qt.Key_O)
+    for _ in range(50):
+        app.processEvents()
+    print(f"  shortcuts follow focus; 'o' in EpochWaveformView: overlap {before} -> {ev.overlap}")
+    assert ev.overlap != before, "'o' did not reach EpochWaveformView"
+    wv.dock.widget().setFocus()
+    for _ in range(50):
+        app.processEvents()
+    assert enabled(wv) and not enabled(ev)
 
     # Split by epoch, then undo.
     before = set(sup.clustering.cluster_ids)
