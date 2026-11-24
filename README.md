@@ -15,11 +15,12 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 | `dy_e0`, ... | median spike depth in that epoch minus the unit's whole-session median (µm, from `spike_positions.npy`) |
 | `fr_minmax` | min / max of the per-epoch rates. Sort ascending to find units that vanish in some epoch |
 
-**EpochWaveformView** (a dock; open more from View > Add view) shows the selected unit's mean waveform in each epoch, coloured by epoch:
+**EpochWaveformView** (a dock; open more from View > Add view) shows the selected unit's waveforms in each epoch, coloured by epoch:
 - **Layout:** epochs sit side by side; `o` overlays them.
-- **Data:** each epoch averages up to 100 spikes, read from the raw data with phy's current filter.
+- **Waveform type:** individual spikes by default; `w` or `m` switches to the per-epoch means and back.
+- **Data:** up to 100 spikes per epoch, read from the raw data with phy's current filter.
 
-**Keyboard shortcuts.** EpochWaveformView uses the same keys as WaveformView (`o`, `w`, ctrl+arrows, ...). Qt cannot give two views one key, so the keys go to whichever of the two you clicked in last. WaveformView has them when phy opens.
+**Keyboard shortcuts.** EpochWaveformView uses the same keys as WaveformView (`o`, `w`, `m`, ctrl+arrows, ...). Qt cannot give two views one key, so the keys go to whichever of the two you clicked in last. WaveformView has them when phy opens. Clicking a waveform view hands it the keys: plain clicks pass through to phy as usual.
 
 **EpochTable** (a dock) has one row per (selected unit, epoch), always grouped by unit whatever the ClusterView sort. It shows up to 4 selected units. Columns:
 

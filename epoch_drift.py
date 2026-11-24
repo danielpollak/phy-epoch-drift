@@ -10,8 +10,8 @@ and adds:
   amplitude), ``dy_eK`` (median spike depth in that epoch minus the unit's whole-session
   median, um) and ``fr_minmax`` (min/max of the per-epoch rates: sort by it to find units
   that vanish somewhere);
-* ``EpochWaveformView``: the selected unit's mean waveform in each epoch, coloured by epoch,
-  side by side (``o`` overlays them);
+* ``EpochWaveformView``: the selected unit's waveforms in each epoch, coloured by epoch, side
+  by side (``o`` overlays the epochs; ``w``/``m`` switch individual spikes <-> means);
 * ``EpochTable``: one row per (selected unit, epoch), always grouped, with n_spikes, fr,
   amp, ptp (peak-to-peak of that epoch's mean waveform on the best channel), dy and wfcorr
   (that epoch's mean waveform correlated with the whole-session mean: shape, not size);
@@ -34,7 +34,7 @@ import numpy as np
 
 from phy import IPlugin, connect
 from phy.cluster.views import WaveformView
-from phy.gui.qt import QApplication, Qt
+from phy.gui.qt import QApplication, QEvent, QObject, Qt
 from phy.gui.widgets import Table
 from phylib.utils import Bunch
 
@@ -146,20 +146,44 @@ def _inside(widget, ancestor):
     return False
 
 
+class _ClickClaims(QObject):
+    """Qt event filter: a mouse press on a waveform canvas hands that view the keys."""
+
+    def __init__(self, claim, view):
+        super().__init__()
+        self._claim, self._view = claim, view
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.MouseButtonPress:
+            self._claim(self._view)
+        return False                    # never consume the event
+
+
 class EpochWaveformView(WaveformView):
-    """Mean waveform of each selected unit in each drift epoch, coloured by epoch."""
+    """Waveforms of each selected unit in each drift epoch, coloured by epoch.
+
+    Two waveform types, cycled with `w` (or `m`): individual spikes (up to N_WAVE per
+    epoch, the default) and the per-epoch means.
+    """
 
     def __init__(self, epoch_waveforms=None, **kwargs):
         self._epoch_waveforms = epoch_waveforms
-        super().__init__(waveforms={"mean_waveforms": lambda cid: None},
-                         waveforms_type="mean_waveforms", **kwargs)
+        self._filters = []
+        super().__init__(waveforms={"waveforms": lambda cid: None,
+                                    "mean_waveforms": lambda cid: None},
+                         waveforms_type="waveforms", **kwargs)
 
     def get_clusters_data(self):
+        spikes = self.waveforms_type == "waveforms"
         bunchs = []
         for cid in self.cluster_ids:
             for e, b in enumerate(self._epoch_waveforms(cid).epochs):
                 b = Bunch(b)        # copy: plotting attaches offsets/colours
-                b.color = tuple(EPOCH_COLORS[e % len(EPOCH_COLORS)]) + (1.,)
+                if spikes and b.spikes is not None:
+                    b.data, alpha = b.spikes, .5
+                else:
+                    alpha = 1.
+                b.color = tuple(EPOCH_COLORS[e % len(EPOCH_COLORS)]) + (alpha,)
                 bunchs.append(b)
         if not bunchs:
             return
@@ -176,33 +200,57 @@ class EpochWaveformView(WaveformView):
         super().plot(**kwargs)
 
     def attach(self, gui):
-        """Share the waveform keyboard shortcuts with phy's WaveformView by focus.
+        """Share the waveform keyboard shortcuts with phy's WaveformView.
 
         phy registers every view's actions on the main window, so this view's `o`, `w`,
-        ctrl+arrows ... would be the same key sequences as WaveformView's. Qt treats two
-        enabled actions with one shortcut as ambiguous and fires neither, which silently
-        broke the keys in *both* views. Instead, only the waveform view that last had focus
-        (click in it) keeps its actions enabled; WaveformView starts with them.
-        Focus is tracked per dock: the canvas itself is a QWindow, not a QWidget.
+        ctrl+arrows ... are the same key sequences as WaveformView's. Qt treats two enabled
+        actions with one shortcut as ambiguous and fires neither. So only one waveform view
+        has its actions enabled at a time: the one last clicked (a mouse press on its
+        canvas, its dock, or keyboard focus moving into it). WaveformView starts with them.
         """
         super().attach(gui)
         self._gui = gui
         self.actions.disable()
-        # The OpenGL canvas is a QWindow inside a container widget in the dock; make sure a
-        # click there gives that container keyboard focus.
         self.dock.widget().setFocusPolicy(Qt.StrongFocus)
+        # The canvases are QWindows embedded in the docks: a click on one does not always
+        # move widget focus, so watch mouse presses on every waveform canvas directly.
+        self._watched = set()
+        for v in [self] + self._waveform_views():
+            self._watch(v)
+
+        @connect
+        def on_view_attached(view, gui_):      # waveform views opened later
+            if gui_ is gui and isinstance(view, WaveformView):
+                self._watch(view)
         QApplication.instance().focusChanged.connect(self._on_focus_changed)
+        QApplication.instance().focusWindowChanged.connect(self._on_focus_window)
+
+    def _watch(self, v):
+        if id(v) in self._watched:
+            return
+        self._watched.add(id(v))
+        f = _ClickClaims(self._claim, v)
+        v.canvas.installEventFilter(f)
+        self._filters.append(f)             # keep a reference: Qt does not
+
+    def _waveform_views(self):
+        return [v for v in self._gui.list_views(WaveformView)]
+
+    def _claim(self, owner):
+        if self._closed:
+            return
+        for v in set(self._waveform_views()) | {self, owner}:
+            (v.actions.enable if v is owner else v.actions.disable)()
+
+    def _on_focus_window(self, window):
+        for v in self._waveform_views():
+            if window is v.canvas:
+                self._claim(v)
 
     def _on_focus_changed(self, old, new):
-        if self._closed or new is None:
-            return
-        others = [v for v in self._gui.list_views(WaveformView) if v is not self]
-        mine = _inside(new, self.dock)
-        if not mine and not any(_inside(new, getattr(v, "dock", None)) for v in others):
-            return                      # focus went to a table, a menu...: leave as is
-        (self.actions.enable if mine else self.actions.disable)()
-        for v in others:
-            (v.actions.disable if mine else v.actions.enable)()
+        for v in self._waveform_views():
+            if _inside(new, getattr(v, "dock", None)):
+                self._claim(v)
 
 
 class EpochTable(Table):
@@ -320,7 +368,7 @@ class EpochDriftPlugin(IPlugin):
                     data = controller.raw_data_filter.apply(data, axis=1)
                     mean = data.mean(axis=0)
                 else:
-                    mean = None
+                    data = mean = None
                 means.append(mean)
                 ns.append(int((k == e).sum()))
                 bunchs.append(Bunch(
@@ -329,6 +377,7 @@ class EpochDriftPlugin(IPlugin):
                     channel_ids=channel_ids,
                     channel_labels=controller._get_channel_labels(channel_ids),
                     channel_positions=model.channel_positions[channel_ids],
+                    spikes=data,            # (n_spikes, n_samples, n_channels) or None
                     alpha=1.))
             ok = [i for i, m in enumerate(means) if m is not None]
             corr = [None] * n_ep

@@ -70,7 +70,8 @@ def render(bunchs, path, title):
     fig, axes = plt.subplots(len(ch), 1, figsize=(4, 1.2 * len(ch)), sharex=True)
     for i, a in enumerate(axes):
         for e, b in enumerate(bunchs):
-            a.plot(b.data[0, :, i], color=b.color[:3], label=f"e{e}")
+            a.plot(b.data[:, :, i].T, color=b.color[:3], alpha=.15, lw=.5)
+            a.plot(b.data[:, :, i].mean(0), color=b.color[:3], label=f"e{e}")
         a.set_ylabel(f"ch {ch[i]}", fontsize=7)
     axes[0].legend(fontsize=7, ncol=len(bunchs))
     fig.suptitle(title)
@@ -140,6 +141,8 @@ def gui_check(ks_dir):
         for e, b in enumerate(bunchs):
             has = st[e].n >= E.MIN_SPIKES
             assert (np.abs(b.data).max() > 0) == has, (cid, e, st[e].n)
+            if has:     # individual spikes by default, up to N_WAVE of them
+                assert b.data.shape[0] == min(st[e].n, E.N_WAVE), (cid, e, b.data.shape)
         render(bunchs, out / f"EpochWaveformView_{name}_{cid}.png", f"unit {cid}")
         tab = c.epoch_drift.table
         b = Barrier()
@@ -179,21 +182,33 @@ def gui_check(ks_dir):
     def enabled(v):
         return v.actions.get("toggle_waveform_overlap").isEnabled()
     assert enabled(wv) and not enabled(ev), "WaveformView should own the keys at start"
-    gui.activateWindow()
-    ev.dock.widget().setFocus()
-    for _ in range(50):
-        app.processEvents()
-    assert enabled(ev) and not enabled(wv), "focus on EpochWaveformView should hand it the keys"
-    before = ev.overlap
-    QTest.keyClick(ev.dock.widget(), Qt.Key_O)
-    for _ in range(50):
-        app.processEvents()
-    print(f"  shortcuts follow focus; 'o' in EpochWaveformView: overlap {before} -> {ev.overlap}")
-    assert ev.overlap != before, "'o' did not reach EpochWaveformView"
-    wv.dock.widget().setFocus()
-    for _ in range(50):
-        app.processEvents()
-    assert enabled(wv) and not enabled(ev)
+    from phy.gui.qt import QPoint
+
+    def click(v):       # a real mouse press on the view's OpenGL canvas
+        gui.activateWindow()
+        QTest.mouseClick(v.canvas, Qt.LeftButton, Qt.NoModifier, QPoint(20, 20))
+        for _ in range(50):
+            app.processEvents()
+
+    def key(v, k):
+        QTest.keyClick(v.canvas, k)
+        for _ in range(50):
+            app.processEvents()
+
+    click(ev)
+    assert enabled(ev) and not enabled(wv), "a click on EpochWaveformView should hand it the keys"
+    o0, t0 = ev.overlap, ev.waveforms_type
+    key(ev, Qt.Key_O)
+    key(ev, Qt.Key_W)
+    print(f"  click + 'o': overlap {o0} -> {ev.overlap}; 'w': {t0} -> {ev.waveforms_type}")
+    assert ev.overlap != o0, "'o' did not reach EpochWaveformView"
+    assert ev.waveforms_type != t0, "'w' did not reach EpochWaveformView"
+    click(wv)
+    assert enabled(wv) and not enabled(ev), "a click on WaveformView should take the keys back"
+    w0 = wv.overlap
+    key(wv, Qt.Key_O)
+    assert wv.overlap != w0 and ev.overlap != o0, "'o' after clicking WaveformView went astray"
+    print("  click on WaveformView takes the keys back; 'o' toggles WaveformView only")
 
     # Split by epoch, then undo.
     before = set(sup.clustering.cluster_ids)
