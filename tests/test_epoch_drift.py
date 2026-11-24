@@ -221,10 +221,29 @@ def gui_check(ks_dir):
     sup.block()
     new = set(sup.clustering.cluster_ids) - before
     assert len(new) == 3 and even not in sup.clustering.cluster_ids, new
+    # The pieces are selected (highlighted in the cluster view) and labelled by epoch.
+    t1 = time.time()
+    while set(sup.selected) != new and time.time() - t1 < 30:
+        app.processEvents()
+    b = Barrier()
+    sup.cluster_view.get_selected(b("sel"))
+    b.wait()
+    highlighted = b.result("sel")[0][0]
+    labels = {cid: c.cluster_metrics["epoch"](cid) for cid in sorted(new)}
+    print(f"split by epoch: {even} ('{c.cluster_metrics['epoch'](even)}') -> {labels};"
+          f" selected {sup.selected}, highlighted in cluster view {highlighted}")
+    assert set(sup.selected) == new and set(highlighted) == new
+    b = Barrier()
+    sup.cluster_view.eval_js(f"table._elementIsVisible(table._getRow({max(new)}))", b("vis"))
+    b.wait()
+    print(f"  pieces scrolled into view: {b.result('vis')[0][0]}")
+    assert b.result("vis")[0][0]
+    assert sorted(labels.values()) == ["e0", "e1", "e2"]
+    assert c.cluster_metrics["epoch"](even) == "all" and c.cluster_metrics["epoch"](lop) == "e1"
     sup.undo()
     sup.block()
     assert set(sup.clustering.cluster_ids) == before
-    print(f"split by epoch: {even} -> {sorted(new)}, undo restored it")
+    print("  undo restored it")
 
     # Close without saving. The undone split still counts as history, so tell phy there is
     # nothing to save; otherwise close() opens a modal "Save?" dialog and the check hangs.

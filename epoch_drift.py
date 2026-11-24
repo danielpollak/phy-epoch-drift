@@ -6,7 +6,8 @@ session and degrade in one epoch, and phy's whole-session views hide that. This 
 cuts the session at the steps in Kilosort's own drift estimate (``ops.npy['dshift']``)
 and adds:
 
-* per-epoch columns in the cluster view: ``fr_eK`` (Hz), ``amp_eK`` (median template
+* per-epoch columns in the cluster view: ``epoch`` (which epochs the cluster has spikes in:
+  ``all``, ``e1``, ``e0+e2``), ``fr_eK`` (Hz), ``amp_eK`` (median template
   amplitude), ``dy_eK`` (median spike depth in that epoch minus the unit's whole-session
   median, um) and ``fr_minmax`` (min/max of the per-epoch rates: sort by it to find units
   that vanish somewhere);
@@ -44,6 +45,7 @@ STEP_UM = 10.0          # a drift step at least this big (um, block-averaged) st
 MIN_EPOCH_S = 60.0      # shorter epochs are merged into their neighbour
 N_WAVE = 100            # spikes per epoch averaged in the waveform view
 MIN_SPIKES = 10         # fewer spikes than this in an epoch: drawn flat, wfcorr blank
+EPOCH_SHARE = 0.01      # an epoch counts in the `epoch` column with >= this share of spikes
 # Epoch colours (RGB 0-1): blue, orange, green, red, purple, brown, pink, grey.
 EPOCH_COLORS = np.array([
     (0.12, 0.47, 0.71), (1.00, 0.50, 0.05), (0.17, 0.63, 0.17), (0.84, 0.15, 0.16),
@@ -344,6 +346,19 @@ class EpochDriftPlugin(IPlugin):
                 return _r(min(fr) / max(fr), 3) if max(fr) > 0 else None
             controller.cluster_metrics["fr_minmax"] = fr_minmax
 
+            def epoch_label(c):
+                """Epochs holding a real share of the cluster's spikes: 'all', 'e1', 'e0+e2'.
+                Stray spikes do not count (fewer than MIN_SPIKES, or under EPOCH_SHARE of
+                the cluster), so an epoch piece from Split by epoch reads as its epoch."""
+                st = stats(c)
+                total = sum(x.n for x in st)
+                on = [e for e, x in enumerate(st)
+                      if x.n >= MIN_SPIKES and total and x.n / total >= EPOCH_SHARE]
+                if len(on) == n_ep:
+                    return "all"
+                return "+".join(f"e{e}" for e in on) or "-"
+            controller.cluster_metrics["epoch"] = epoch_label
+
         # Per-epoch mean waveforms (raw data reads; cached per cluster and filter).
         wave_cache = {}
 
@@ -430,6 +445,18 @@ class EpochDriftPlugin(IPlugin):
             sup = controller.supervisor
             sup.actions.separator()
 
+            def split_and_select(spike_ids, rel):
+                # Go through phy's task queue, as its own split action does, so that phy
+                # selects the new clusters afterwards (highlighted in the cluster view, all
+                # views showing them) and the split sits in the undo history like any other.
+                # Calling sup.split() directly skipped that, leaving nothing selected.
+                before = set(sup.clustering.cluster_ids)
+                sup.task_logger.enqueue(sup, "split", spike_ids, rel)
+                sup.task_logger.process()
+                # Selecting does not scroll the cluster view; bring the pieces into sight.
+                for cid in sorted(set(sup.clustering.cluster_ids) - before):
+                    sup.cluster_view.scroll_to(cid)
+
             @sup.actions.add(menu="&Edit", name="split_by_epoch")
             def split_by_epoch():
                 """Split the selected unit into one cluster per drift epoch."""
@@ -442,7 +469,7 @@ class EpochDriftPlugin(IPlugin):
                 if len(np.unique(k)) < 2:
                     logger.warning("Split by epoch: all spikes are in one epoch.")
                     return
-                sup.split(spike_ids=s.astype(np.int64), spike_clusters_rel=k + 1)
+                split_and_select(s.astype(np.int64), k + 1)
 
             def make_split_off(e):
                 def split_off():
@@ -455,7 +482,7 @@ class EpochDriftPlugin(IPlugin):
                     if len(se) == 0 or len(se) == len(s):
                         logger.warning("Split off e%d: nothing to split.", e)
                         return
-                    sup.split(spike_ids=se.astype(np.int64))
+                    split_and_select(se.astype(np.int64), 0)
                 split_off.__doc__ = f"Split epoch e{e} of the selected unit off into its own cluster."
                 return split_off
 

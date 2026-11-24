@@ -10,6 +10,7 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 
 | column | meaning |
 |---|---|
+| `epoch` | which epochs the cluster has spikes in: `all`, `e1`, `e0+e2`. Stray spikes don't count (fewer than 10, or under 1% of the cluster). Pieces from Split by epoch read as their epoch |
 | `fr_e0`, `fr_e1`, ... | firing rate (Hz) in each epoch |
 | `amp_e0`, ... | median Kilosort template amplitude in each epoch |
 | `dy_e0`, ... | median spike depth in that epoch minus the unit's whole-session median (µm, from `spike_positions.npy`) |
@@ -35,7 +36,7 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 - **Split off epoch eK:** detach one epoch into its own cluster.
 - **Write epochs.tsv:** see Epochs below.
 
-Label the pieces good, MUA or noise as usual, and merge back if a split was wrong.
+After a split, the new pieces are selected, so they're highlighted in ClusterView, scrolled into view, and shown in every view. Label them good, MUA or noise as usual (one at a time, or several selected together), and merge pieces back with `g` if they belong together.
 
 ## Epochs
 
