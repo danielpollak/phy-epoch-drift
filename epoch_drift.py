@@ -29,6 +29,7 @@ Enable in ~/.phy/phy_config.py:
 import csv
 import json
 import logging
+import os
 from pathlib import Path
 
 import numpy as np
@@ -45,7 +46,13 @@ STEP_UM = 10.0          # a drift step at least this big (um, block-averaged) st
 MIN_EPOCH_S = 60.0      # shorter epochs are merged into their neighbour
 N_WAVE = 100            # spikes per epoch averaged in the waveform view
 MIN_SPIKES = 10         # fewer spikes than this in an epoch: drawn flat, wfcorr blank
-EPOCH_SHARE = 0.01      # an epoch counts in the `epoch` column with >= this share of spikes
+SCALE_RANGE = (0.05, 50.)  # EpochWaveformView zoom factors outside this reset to 1
+EPOCH_SHARE = 0.01     # an epoch counts in the `epoch` column with >= this share of spikes
+# Add the per-epoch columns (epoch, fr_eK, amp_eK, dy_eK, fr_minmax) to the cluster view.
+# False leaves phy's own columns only; EpochWaveformView, EpochTable and the split actions
+# are unaffected. Takes effect the next time phy is opened. EPOCH_DRIFT_COLUMNS=1 in the
+# environment turns them on without editing this file (the GUI check in tests/ does this).
+CLUSTER_COLUMNS = os.environ.get("EPOCH_DRIFT_COLUMNS", "0") == "1"
 # Epoch colours (RGB 0-1): blue, orange, green, red, purple, brown, pink, grey.
 EPOCH_COLORS = np.array([
     (0.12, 0.47, 0.71), (1.00, 0.50, 0.05), (0.17, 0.63, 0.17), (0.84, 0.15, 0.16),
@@ -199,7 +206,24 @@ class EpochWaveformView(WaveformView):
 
     def plot(self, **kwargs):
         self.data_bounds = None         # rescale per selection (empty epochs are flat)
+        self._sane_scaling()
         super().plot(**kwargs)
+
+    def _sane_scaling(self):
+        """Undo runaway zoom. Each shift/ctrl+arrow press scales by 1.1, and the result is
+        saved in .phy/state.json. A held or auto-repeated key (seen over VNC) can drive the
+        probe's horizontal scaling to ~1e-9, which stacks both probe columns on top of each
+        other. Any factor outside SCALE_RANGE goes back to 1."""
+        lo, hi = SCALE_RANGE
+        fix = lambda s: tuple(float(x) if lo <= x <= hi else 1. for x in s)  # noqa: E731
+        self.boxed._box_scaling = fix(self.boxed._box_scaling)
+        self.boxed._layout_scaling = fix(self.boxed._layout_scaling)
+
+    def reset_scaling(self):
+        """Reset box and probe scaling to phy's defaults."""
+        self.boxed._box_scaling = (1., 1.)
+        self.boxed._layout_scaling = (1., 1.)
+        self.boxed.update()
 
     def attach(self, gui):
         """Share the waveform keyboard shortcuts with phy's WaveformView.
@@ -212,6 +236,8 @@ class EpochWaveformView(WaveformView):
         """
         super().attach(gui)
         self._gui = gui
+        self.actions.separator()
+        self.actions.add(self.reset_scaling)
         self.actions.disable()
         self.dock.widget().setFocusPolicy(Qt.StrongFocus)
         # The canvases are QWindows embedded in the docks: a click on one does not always
@@ -332,7 +358,7 @@ class EpochDriftPlugin(IPlugin):
                     None if ys is None else ys[s], epochs)
             return stats_cache[cid]
 
-        if n_ep > 1:
+        if n_ep > 1 and CLUSTER_COLUMNS:
             for e in range(n_ep):
                 controller.cluster_metrics[f"fr_e{e}"] = lambda c, e=e: _r(stats(c)[e].fr, 2)
             for e in range(n_ep):
