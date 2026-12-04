@@ -38,6 +38,7 @@ from phy import IPlugin, connect
 from phy.cluster.views import WaveformView
 from phy.gui.qt import QApplication, QEvent, QObject, Qt
 from phy.gui.widgets import Table
+from phy.utils.color import selected_cluster_color
 from phylib.utils import Bunch
 
 logger = logging.getLogger("phy")
@@ -183,26 +184,48 @@ class EpochWaveformView(WaveformView):
                          waveforms_type="waveforms", **kwargs)
 
     def get_clusters_data(self):
+        """Overlap off (default): every (unit, epoch) gets its own slot, coloured by epoch.
+        Overlap on (`o`): one slot per epoch, and the selected units are overlaid inside it,
+        coloured by unit as in phy's WaveformView. Epochs never collapse onto one slot."""
         spikes = self.waveforms_type == "waveforms"
-        bunchs = []
-        for cid in self.cluster_ids:
-            for e, b in enumerate(self._epoch_waveforms(cid).epochs):
+        bunchs, n_epochs = [], 0
+        for ci, cid in enumerate(self.cluster_ids):
+            epochs = self._epoch_waveforms(cid).epochs
+            n_epochs = max(n_epochs, len(epochs))
+            for e, b in enumerate(epochs):
                 b = Bunch(b)        # copy: plotting attaches offsets/colours
                 if spikes and b.spikes is not None:
                     b.data, alpha = b.spikes, .5
                 else:
                     alpha = 1.
-                b.color = tuple(EPOCH_COLORS[e % len(EPOCH_COLORS)]) + (alpha,)
+                if self._overlap:
+                    b.color = selected_cluster_color(ci, alpha)
+                else:
+                    b.color = tuple(EPOCH_COLORS[e % len(EPOCH_COLORS)]) + (alpha,)
+                b.epoch = e
                 bunchs.append(b)
         if not bunchs:
             return
-        # Lay epochs (and units) out side by side on shared channels.
-        from phy.cluster.views.waveform import _get_clu_offsets
-        offsets = _get_clu_offsets(bunchs)
-        n = max(offsets) + 1
+        if self._overlap:
+            offsets, n = [b.epoch for b in bunchs], n_epochs
+        else:
+            # Lay epochs (and units) out side by side on shared channels.
+            from phy.cluster.views.waveform import _get_clu_offsets
+            offsets = _get_clu_offsets(bunchs)
+            n = max(offsets) + 1
         for i, (b, off) in enumerate(zip(bunchs, offsets)):
             b.index, b.offset, b.n_clu = i, off, n
         return bunchs
+
+    def _plot_cluster(self, bunch):
+        # phy's _overlap_transform puts every bunch in one slot when overlap is on. The
+        # slots above already encode the overlap, so draw as if it were off. (_overlap, not
+        # the overlap property, whose setter replots.)
+        overlap, self._overlap = self._overlap, False
+        try:
+            super()._plot_cluster(bunch)
+        finally:
+            self._overlap = overlap
 
     def plot(self, **kwargs):
         self.data_bounds = None         # rescale per selection (empty epochs are flat)
