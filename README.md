@@ -6,7 +6,7 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 
 ## What it adds
 
-**ClusterView columns** (one row per unit, as usual; all sortable):
+**ClusterView columns** (one row per unit, as usual; all sortable). **Off by default** since 2026-11-28: set `CLUSTER_COLUMNS = True` at the top of `epoch_drift.py`, or start phy with `EPOCH_DRIFT_COLUMNS=1` in the environment, to show them. The views below are not affected.
 
 | column | meaning |
 |---|---|
@@ -51,6 +51,49 @@ Phy's status bar for EpochWaveformView names the source of the epochs. The epoch
 **Example (SC81):** 3 epochs, 0–1632 s, 1632–3122 s and 3122–3630 s. They come from drift steps of 60 µm and 18 µm, which are the recording-day boundaries. The next-largest steps are 4 µm.
 
 **Nothing is written into the sort folder** unless you choose Edit > Write epochs.tsv. That action writes the current epochs there, so you can edit the boundaries and reopen phy.
+
+## Does it help? SC81, before and after
+
+The same Kilosort 4 sort of SC81 was curated twice:
+- **Before:** curated in phy alone, with no plugin (saved 2026-11-24).
+- **After:** curated again from the raw Kilosort output with this plugin, splitting units by epoch where needed (saved 2026-11-29).
+
+The tables count clusters of each label among those present in each epoch. Present uses the same rule as the `epoch` column: at least 10 spikes in the epoch, and at least 1% of the cluster's spikes.
+
+| epoch | label | before | after | change |
+|---|---|---|---|---|
+| e0 (0-1632 s) | good | 65 | 124 | **+59** |
+| | mua | 42 | 73 | +31 |
+| | noise | 182 | 94 | -88 |
+| e1 (1632-3122 s) | good | 52 | 103 | **+51** |
+| | mua | 42 | 80 | +38 |
+| | noise | 170 | 85 | -85 |
+| e2 (3122-3630 s) | good | 34 | 74 | **+40** |
+| | mua | 38 | 81 | +43 |
+| | noise | 161 | 83 | -78 |
+
+Good units per epoch roughly doubled (1.9x, 2.0x, 2.2x), and most of the gain came from clusters previously labelled noise. 4 clusters were left unlabelled before; none are after.
+
+**Compare per epoch, not across the whole session.** Split by epoch turns one neuron into one cluster per epoch, so whole-session cluster counts overstate how many neurons there are: 74 good before, 142 after. Within a single epoch, an epoch-split neuron counts once. An ordinary split that leaves both halves good still counts twice.
+
+**Example unit.** Kilosort cluster 130 was labelled noise before. After, it was split into its three epochs, and each piece was labelled good.
+
+![SC81 cluster 130: whole-session vs per-epoch waveforms](docs/sc81_unit130.png)
+
+**What the figure shows:**
+- **Per-epoch panels:** 100 random spikes from each epoch, read from the raw data and high-passed at 150 Hz as phy does. Each epoch has a clean, consistent waveform.
+- **The unit moves:** its peak sits at 1380 µm in e0, then 1460 µm in e1 and 1480 µm in e2. That is about 100 µm across the two drift steps.
+- **Whole-session panel:** this is what phy's WaveformView samples. Three quarters of the spikes come from e0, so the mean looks like e0's waveform, blurred over 8 channel rows.
+- **Peak amplitude:** the whole-session mean peaks at 79 µV, below every epoch's own peak (94, 108 and 113 µV). The coloured lines are the per-epoch means.
+- **Likely why it was labelled noise:** the reason wasn't recorded. A waveform spread over many rows with a weak peak is the probable one. Amplitude and feature views that jump at each epoch boundary may also have contributed.
+
+To draw the figure:
+
+```bash
+python docs/make_readme_figure.py KS_DIR 373 374 375 --out docs/sc81_unit130.png
+```
+
+Pass the cluster ids of the unit's pieces in the curated sort.
 
 ## Install
 

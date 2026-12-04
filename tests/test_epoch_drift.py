@@ -16,6 +16,7 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+os.environ["EPOCH_DRIFT_COLUMNS"] = "1"   # the GUI check asserts the per-epoch columns exist
 import epoch_drift as E  # noqa: E402
 
 
