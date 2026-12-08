@@ -52,13 +52,90 @@ Phy's status bar for EpochWaveformView names the source of the epochs. The epoch
 
 **Nothing is written into the sort folder** unless you choose Edit > Write epochs.tsv. That action writes the current epochs there, so you can edit the boundaries and reopen phy.
 
-## Does it help? SC81, before and after
+## Does it help? Four recordings, before and after
 
-The same Kilosort 4 sort of SC81 was curated twice:
-- **Before:** curated in phy alone, with no plugin (saved 2026-11-24).
-- **After:** curated again from the raw Kilosort output with this plugin, splitting units by epoch where needed (saved 2026-11-29).
+Four Kilosort 4 sorts were curated again from the raw Kilosort output with this plugin, splitting units by epoch where needed. Each is compared with the labels the same sort had before.
 
-The tables count clusters of each label among those present in each epoch. Present uses the same rule as the `epoch` column: at least 10 spikes in the epoch, and at least 1% of the cluster's spikes.
+All the tables count clusters of each label among those present in each epoch. Present uses the same rule as the `epoch` column: at least 10 spikes in the epoch, and at least 1% of the cluster's spikes.
+
+**Good units per epoch, before -> after:**
+
+| recording | before was | e0 | e1 | e2 | e3 |
+|---|---|---|---|---|---|
+| SC80 | Kilosort's own labels (never curated) | 114 -> 228 (2.0x) | 102 -> 230 (2.3x) | 119 -> 200 (1.7x) | 156 -> 271 (1.7x) |
+| SC81 | phy alone | 65 -> 124 (1.9x) | 52 -> 103 (2.0x) | 34 -> 74 (2.2x) | |
+| SC83 | phy alone, unknown curator | 94 -> 160 (1.7x) | 38 -> 115 (3.0x) | 49 -> 131 (2.7x) | |
+| SC84 | phy alone | 27 -> 41 (1.5x) | 31 -> 61 (2.0x) | 34 -> 66 (1.9x) | |
+
+In every epoch of every recording, the count of good units went up, by 1.5x to 3.0x. The SC80 gain is against a weaker baseline than the other three: Kilosort labels clusters only good or mua, never noise.
+
+**Why the before labels differ in kind:**
+- **SC80:** the NAS copy had an empty `cluster_group.tsv`, so the analysis pipeline fell back to Kilosort's `KSLabel`. Its session data used all 182 Kilosort-good clusters in every epoch, including ones that barely fire there.
+- **SC81:** curated in phy without the plugin (saved 2026-11-24).
+- **SC83:** a curation of unknown origin, found on the NAS (saved 2026-11-29) and overwritten by the new one. A backup copy is kept. The pipeline's SC83 session data predates it; it used 88 good units, from an earlier curation.
+- **SC84:** curated in phy without the plugin (saved 2026-03-09).
+
+**The epochs used to count:**
+- **SC80 and SC83:** the subject YAML's `drift_epochs`, converted to seconds by `mouse-hunt/pipeline/processing/drift_epochs.py`.
+  - SC80 was also curated on these epochs.
+  - SC83 was curated on the epochs the plugin found in Kilosort's drift estimate, because it had no `epochs.tsv` yet.
+- **SC81:** the drift steps Kilosort found. They are also what it was curated on.
+- **SC84:** a hand-made `epochs.tsv`, which it was also curated on.
+
+The counts come from `python docs/count_labels_per_epoch.py AFTER_DIR BEFORE_DIR`.
+
+### SC80 (Kilosort labels -> curated, 2026-12-07)
+
+| epoch | label | before | after | change |
+|---|---|---|---|---|
+| e0 (0-856 s) | good | 114 | 228 | **+114** |
+| | mua | 313 | 66 | -247 |
+| | noise | 0 | 169 | +169 |
+| e1 (856-2657 s) | good | 102 | 230 | **+128** |
+| | mua | 280 | 53 | -227 |
+| | noise | 0 | 135 | +135 |
+| e2 (2657-3990 s) | good | 119 | 200 | **+81** |
+| | mua | 298 | 57 | -241 |
+| | noise | 0 | 313 | +313 |
+| e3 (3990-9511 s) | good | 156 | 271 | **+115** |
+| | mua | 345 | 72 | -273 |
+| | noise | 0 | 243 | +243 |
+
+Whole session: 182 good before, 293 after. 6 clusters are unlabelled after.
+
+### SC83 (unknown curation -> curated, 2026-12-03)
+
+| epoch | label | before | after | change |
+|---|---|---|---|---|
+| e0 (0-1414 s) | good | 94 | 160 | **+66** |
+| | mua | 95 | 63 | -32 |
+| | noise | 329 | 140 | -189 |
+| e1 (1414-2642 s) | good | 38 | 115 | **+77** |
+| | mua | 53 | 60 | +7 |
+| | noise | 178 | 103 | -75 |
+| e2 (2642-4538 s) | good | 49 | 131 | **+82** |
+| | mua | 63 | 65 | +2 |
+| | noise | 196 | 123 | -73 |
+
+Whole session: 108 good before, 180 after. 13 clusters were unlabelled before; none are after.
+
+### SC84 (phy alone -> curated, 2026-12-04)
+
+| epoch | label | before | after | change |
+|---|---|---|---|---|
+| e0 (0-70 s) | good | 27 | 41 | **+14** |
+| | mua | 24 | 14 | -10 |
+| | noise | 70 | 58 | -12 |
+| e1 (70-963 s) | good | 31 | 61 | **+30** |
+| | mua | 49 | 21 | -28 |
+| | noise | 160 | 149 | -11 |
+| e2 (963-2843 s) | good | 34 | 66 | **+32** |
+| | mua | 61 | 26 | -35 |
+| | noise | 191 | 177 | -14 |
+
+Whole session: 48 good before, 87 after. Unlike SC81 and SC83, most of the gain came from clusters previously labelled mua, not noise.
+
+### SC81 (phy alone -> curated, 2026-11-29)
 
 | epoch | label | before | after | change |
 |---|---|---|---|---|
