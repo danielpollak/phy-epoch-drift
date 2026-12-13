@@ -174,10 +174,10 @@ Pass the cluster ids of the unit's pieces in the curated sort.
 
 ## Install
 
-Requires phy 2.0b6 (the `phy3` env); nothing extra is installed. Add these two lines to `~/.phy/phy_config.py`:
+Requires phy 2.0b6; nothing else is installed. Add these two lines to `~/.phy/phy_config.py`:
 
 ```python
-c.Plugins.dirs += [r'C:\Users\dan\Documents\phy_plugins']
+c.Plugins.dirs += [r'C:\path\to\phy-epoch-drift']      # this folder, or the folder holding it
 c.TemplateGUI.plugins = ['EpochDriftPlugin']
 ```
 
@@ -186,7 +186,6 @@ Phy scans plugin folders recursively and skips folders with `test` in the name, 
 ## Tests
 
 ```bash
-conda activate phy3
 python tests/test_epoch_drift.py                 # epoch detection, stats, epochs.tsv
 python tests/test_epoch_drift.py --gui COPY_OF_KS_DIR
 ```
@@ -198,3 +197,7 @@ python tests/test_epoch_drift.py --gui COPY_OF_KS_DIR
 **Before running it:**
 - **Point it at a copy of the sort.** Phy writes its `.phy/` cache into whatever folder it opens. You can leave out `pc_features.npy` when copying.
 - **Expect a real phy window.** The check opens one for about a minute, because phy's cluster view (QtWebEngine) crashes under Qt's offscreen platform.
+
+## License
+
+[MIT](LICENSE)

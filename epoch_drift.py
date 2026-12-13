@@ -23,7 +23,7 @@ label), otherwise from drift steps of at least ``STEP_UM``. Nothing is written t
 folder unless you run Edit > "Write epochs.tsv".
 
 Enable in ~/.phy/phy_config.py:
-    c.Plugins.dirs += [r'C:\\Users\\dan\\Documents\\phy_plugins']
+    c.Plugins.dirs += [r'/path/to/this/folder']
     c.TemplateGUI.plugins = ['EpochDriftPlugin']
 """
 import csv
