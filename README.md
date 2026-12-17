@@ -20,6 +20,7 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 - **Layout:** epochs sit side by side; `o` overlays them.
 - **Waveform type:** individual spikes by default; `w` or `m` switches to the per-epoch means and back.
 - **Data:** up to 100 spikes per epoch, read from the raw data with phy's current filter.
+  - On wideband recordings (Neuropixels 2.0), phy's filtering makes the snippet edges flare. Enable the `padded_waveforms` plugin alongside this one, and these waveforms use its filtering instead.
 
 **Keyboard shortcuts.** EpochWaveformView uses the same keys as WaveformView (`o`, `w`, `m`, ctrl+arrows, ...). Qt cannot give two views one key, so the keys go to whichever of the two you clicked in last. WaveformView has them when phy opens. Clicking a waveform view hands it the keys: plain clicks pass through to phy as usual.
 

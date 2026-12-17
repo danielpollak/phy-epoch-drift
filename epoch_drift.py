@@ -426,10 +426,17 @@ class EpochDriftPlugin(IPlugin):
                     se = np.sort(rng.choice(se, N_WAVE, replace=False))
                 data = None
                 if len(se) >= MIN_SPIKES:
-                    data = model.get_waveforms(se, channel_ids)
+                    # The padded_waveforms plugin, if enabled, filters with context around
+                    # the snippet. phy's own way flares at the edges on wideband (NP2.0) data.
+                    padded = getattr(controller, "filtered_waveforms", None)
+                    if padded is not None:
+                        data = padded(se, channel_ids)
+                    else:
+                        data = model.get_waveforms(se, channel_ids)
+                        if data is not None and data.size:
+                            data = data - np.median(data, axis=1)[:, np.newaxis, :]
+                            data = controller.raw_data_filter.apply(data, axis=1)
                 if data is not None and data.size:
-                    data = data - np.median(data, axis=1)[:, np.newaxis, :]
-                    data = controller.raw_data_filter.apply(data, axis=1)
                     mean = data.mean(axis=0)
                 else:
                     data = mean = None
