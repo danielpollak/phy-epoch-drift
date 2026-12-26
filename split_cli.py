@@ -5,6 +5,8 @@ each cluster in turn:
 - every piece gets a new cluster id, and the parent id disappears;
 - the pieces inherit the parent's labels (group, KSLabel, ...), as phy does;
 - the epochs are the same as the plugin's (epochs.tsv, else ops.npy drift steps).
+- spikes outside every epoch (when epochs.tsv leaves gaps) stay with the rest under --epoch,
+  and become one more piece under --all-epochs.
 
 The files are written the way phy's own Save writes them: spike_clusters.npy and one
 cluster_<field>.tsv per label. phy's cache (.phy/spikes_per_cluster.pkl, new_cluster_id.json)
@@ -119,7 +121,7 @@ def main():
         sys.exit(f"--epoch {a.epoch}: this sort has epochs e0..e{len(epochs) - 1}")
 
     spike_clusters = np.asarray(model.spike_clusters, dtype=np.int64)
-    spike_epoch = epoch_index(model.spike_times, epochs)
+    spike_epoch = epoch_index(model.spike_times, epochs, duration)
     groups = model.metadata.get("group", {})
     plans, skipped = plan_splits(spike_clusters, spike_epoch, len(epochs), a.epoch)
     if a.groups is not None:
@@ -156,7 +158,9 @@ def main():
 
     rows = []
     for c, (idx, rel) in sorted(plans.items()):
-        r = np.maximum(rel, 0)  # spikes outside every epoch go with piece 0
+        # --epoch: spikes outside every epoch stay with the rest. --all-epochs: they become
+        # a piece of their own, as Split by epoch does in the GUI.
+        r = rel if a.epoch is not None else rel + 1
         up = clustering.split(idx, r)
         meta.set_from_descendants(up.descendants, largest_old_cluster=up.largest_old_cluster)
         for new in up.added:

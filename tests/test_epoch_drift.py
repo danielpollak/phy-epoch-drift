@@ -43,6 +43,51 @@ def test_tsv_roundtrip_and_override():
         assert src == "epochs.tsv" and ep == [(0.0, 10.5), (10.5, 30.0)]
 
 
+def test_tsv_sample_columns_are_exact_and_preferred():
+    fs = 30000.0
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "epochs.tsv"
+        # start_s is deliberately wrong: the sample columns must win when fs is known.
+        p.write_text("start_s\tend_s\tlabel\tstart_sample\tend_sample\n"
+                     "0\t1.000\ta\t0\t30017\n9\t2.000\tb\t30017\t60000\n")
+        assert E.read_epochs_tsv(p, fs) == [(0.0, 30017 / fs), (30017 / fs, 2.0)]
+        # Without a rate, start_s/end_s are read, and here they overlap: rejected.
+        try:
+            E.read_epochs_tsv(p)
+            raise AssertionError("overlapping start_s/end_s accepted")
+        except ValueError:
+            pass
+        # params.py supplies the rate when load_epochs is not given one.
+        (Path(t) / "params.py").write_text("sample_rate = 30000.\nn_channels_dat = 4\n")
+        ep, _ = E.load_epochs(t, duration=2.0)
+        assert ep[0][1] == 30017 / fs
+        # A spike on the boundary sample belongs to the second epoch, one before it to the first.
+        assert E.epoch_index([30016 / fs, 30017 / fs], ep).tolist() == [0, 1]
+        E.write_epochs_tsv(p, ep, sample_rate=fs, labels=["a", "b"])
+        assert E.read_epochs_tsv(p, fs) == ep
+        assert "30017" in p.read_text()
+
+
+def test_tsv_gaps_allowed_overlaps_rejected():
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "epochs.tsv"
+        E.write_epochs_tsv(p, [(10, 20), (30, 40)])
+        ep = E.read_epochs_tsv(p)
+        assert ep == [(10.0, 20.0), (30.0, 40.0)]
+        assert E.uncovered_s(ep, 50.0) == 30.0
+        idx = E.epoch_index([5, 15, 25, 35, 40, 45], ep, duration=50.0).tolist()
+        assert idx == [-1, 0, -1, 1, -1, -1], idx     # 40 is the start of the trailing gap
+        st = E.epoch_stats(np.array([5., 15, 25, 35]), None, None, ep, duration=50.0)
+        assert [s.n for s in st] == [1, 1]
+        for bad in ([(0, 20), (15, 40)], [(5, 5)]):
+            E.write_epochs_tsv(p, bad)
+            try:
+                E.read_epochs_tsv(p)
+            except ValueError:
+                continue
+            raise AssertionError(f"{bad} was accepted")
+
+
 def test_epoch_stats_match_histogram():
     rng = np.random.default_rng(1)
     t = np.sort(rng.uniform(0, 300, 5000))

@@ -15,12 +15,15 @@ and adds:
   by side (``o`` overlays the epochs; ``w``/``m`` switch individual spikes <-> means);
 * ``EpochTable``: one row per (selected unit, epoch), always grouped, with n_spikes, fr,
   amp, ptp (peak-to-peak of that epoch's mean waveform on the best channel), dy and wfcorr
-  (that epoch's mean waveform correlated with the whole-session mean: shape, not size);
+  (that epoch's mean waveform correlated with the mean over all epochs: shape, not size);
 * Edit-menu actions "Split by epoch" and "Split off epoch K" (undoable with Ctrl+Z).
 
 Epochs come from ``epochs.tsv`` beside the sort if it exists (columns start_s, end_s,
-label), otherwise from drift steps of at least ``STEP_UM``. Nothing is written to the sort
-folder unless you run Edit > "Write epochs.tsv".
+label, and optionally start_sample, end_sample, which are exact and preferred), otherwise
+from drift steps of at least ``STEP_UM``. The epochs in ``epochs.tsv`` need not cover the
+whole recording: spikes outside every epoch are left out of the per-epoch columns, views and
+table (phy's own views still show them). Nothing is written to the sort folder unless you
+run Edit > "Write epochs.tsv".
 
 Enable in ~/.phy/phy_config.py:
     c.Plugins.dirs += [r'/path/to/this/folder']
@@ -87,26 +90,71 @@ def detect_epochs(dshift, batch_s, duration, step_um=STEP_UM, min_epoch_s=MIN_EP
     return list(zip(edges[:-1], edges[1:]))
 
 
-def read_epochs_tsv(path):
+def read_sample_rate(dir_path):
+    """sample_rate from the sort's params.py, or None if it can't be read."""
+    p = Path(dir_path) / "params.py"
+    if not p.exists():
+        return None
+    ns = {}
+    try:
+        exec(p.read_text(), {}, ns)     # phy reads params.py the same way
+        return float(ns["sample_rate"])
+    except Exception:                   # noqa: BLE001 -- a broken params.py: fall back to seconds
+        return None
+
+
+def read_epochs_tsv(path, sample_rate=None):
+    """Epochs from an epochs.tsv, as a sorted list of (start_s, end_s).
+
+    Each row is one epoch, [start, end): the start is in it, the end is not. Boundaries come
+    from start_sample/end_sample when the file has them and sample_rate is known (exact, and
+    converted the way phy converts spike samples to seconds), otherwise from start_s/end_s.
+    The epochs need not cover the recording: time outside every epoch belongs to none.
+    Raises ValueError on an empty, reversed or overlapping epoch."""
     with open(path, newline="") as f:
         rows = list(csv.DictReader(f, delimiter="\t"))
-    return [(float(r["start_s"]), float(r["end_s"])) for r in rows]
+    exact = sample_rate is not None and all(
+        (r.get("start_sample") or "").strip() and (r.get("end_sample") or "").strip()
+        for r in rows)
+    if exact:
+        epochs = [(int(r["start_sample"]) / sample_rate, int(r["end_sample"]) / sample_rate)
+                  for r in rows]
+    else:
+        epochs = [(float(r["start_s"]), float(r["end_s"])) for r in rows]
+    if not epochs:
+        raise ValueError(f"{path}: no epochs")
+    epochs.sort()
+    for a, b in epochs:
+        if not b > a:
+            raise ValueError(f"{path}: epoch {a:g}-{b:g} s ends before it starts")
+    for (a0, b0), (a1, b1) in zip(epochs, epochs[1:]):
+        if a1 < b0:
+            raise ValueError(f"{path}: epochs {a0:g}-{b0:g} s and {a1:g}-{b1:g} s overlap")
+    return epochs
 
 
-def write_epochs_tsv(path, epochs):
+def write_epochs_tsv(path, epochs, sample_rate=None, labels=None):
+    """Write epochs as epochs.tsv. With sample_rate, also write start_sample/end_sample,
+    which read_epochs_tsv then prefers."""
     with open(path, "w", newline="") as f:
         w = csv.writer(f, delimiter="\t")
-        w.writerow(["start_s", "end_s", "label"])
+        w.writerow(["start_s", "end_s", "label"]
+                   + (["start_sample", "end_sample"] if sample_rate else []))
         for k, (a, b) in enumerate(epochs):
-            w.writerow([f"{a:.3f}", f"{b:.3f}", f"e{k}"])
+            row = [f"{a:.6f}", f"{b:.6f}", labels[k] if labels else f"e{k}"]
+            if sample_rate:
+                row += [int(round(a * sample_rate)), int(round(b * sample_rate))]
+            w.writerow(row)
 
 
-def load_epochs(dir_path, duration, step_um=STEP_UM):
+def load_epochs(dir_path, duration, step_um=STEP_UM, sample_rate=None):
     """-> (epochs, source). epochs.tsv if present, else drift steps from ops.npy, else one
-    epoch covering the whole recording."""
+    epoch covering the whole recording. sample_rate defaults to the one in params.py."""
     d = Path(dir_path)
     if (d / "epochs.tsv").exists():
-        return read_epochs_tsv(d / "epochs.tsv"), "epochs.tsv"
+        if sample_rate is None:
+            sample_rate = read_sample_rate(d)
+        return read_epochs_tsv(d / "epochs.tsv", sample_rate), "epochs.tsv"
     if (d / "ops.npy").exists():
         ops = np.load(d / "ops.npy", allow_pickle=True).item()
         if "dshift" in ops and ops.get("dshift") is not None:
@@ -116,19 +164,34 @@ def load_epochs(dir_path, duration, step_um=STEP_UM):
     return [(0.0, float(duration))], "no drift estimate: one epoch"
 
 
-def epoch_index(times, epochs):
-    """Epoch number of each time (-1 outside every epoch)."""
+def uncovered_s(epochs, duration):
+    """Seconds of [0, duration] that lie in no epoch."""
+    covered = sum(max(0.0, min(b, duration) - max(a, 0.0)) for a, b in epochs)
+    return max(0.0, float(duration) - covered)
+
+
+def epoch_index(times, epochs, duration=None):
+    """Epoch number of each time (-1 outside every epoch). Epochs are [start, end).
+
+    A time exactly at the last epoch's end counts in that epoch when that end is the end of
+    the recording (phy sets the duration to the last spike's time when the raw data is
+    missing). Pass duration so that a gap after the last epoch stays a gap; without it, the
+    last epoch is assumed to run to the end."""
     t = np.asarray(times, float)
     out = np.full(t.shape, -1, int)
     for k, (a, b) in enumerate(epochs):
         out[(t >= a) & (t < b)] = k
-    out[t == epochs[-1][1]] = len(epochs) - 1   # the final sample belongs to the last epoch
+    end = epochs[-1][1]
+    if duration is None or end >= duration:
+        out[t == end] = len(epochs) - 1
     return out
 
 
-def epoch_stats(times, amps, ys, epochs):
-    """Per-epoch n, rate (Hz), median amplitude, median depth shift (um) for one unit."""
-    k = epoch_index(times, epochs)
+def epoch_stats(times, amps, ys, epochs, duration=None):
+    """Per-epoch n, rate (Hz), median amplitude, median depth shift (um) for one unit.
+    Spikes outside every epoch are not counted (depth shifts are still relative to the
+    median of all the unit's spikes)."""
+    k = epoch_index(times, epochs, duration)
     y0 = float(np.median(ys)) if ys is not None and len(ys) else np.nan
     out = []
     for e, (a, b) in enumerate(epochs):
@@ -355,10 +418,13 @@ class EpochDriftPlugin(IPlugin):
         model = controller.model
         dir_path = Path(controller.dir_path)
         duration = float(model.duration)
-        epochs, source = load_epochs(dir_path, duration)
+        epochs, source = load_epochs(dir_path, duration, sample_rate=float(model.sample_rate))
         n_ep = len(epochs)
+        gap_s = uncovered_s(epochs, duration)
+        if gap_s > 0:
+            source += f"; {gap_s:.0f} s outside any epoch"
         logger.info("epoch_drift: %d epochs from %s: %s", n_ep, source,
-                    ", ".join(f"e{k} {a:.0f}-{b:.0f} s" for k, (a, b) in enumerate(epochs)))
+                    ", ".join(f"e{k} {a:.1f}-{b:.1f} s" for k, (a, b) in enumerate(epochs)))
         self.controller, self.epochs = controller, epochs
         controller.epoch_drift = self          # for tests and the IPython view
         times = model.spike_times
@@ -378,7 +444,7 @@ class EpochDriftPlugin(IPlugin):
                 s = spikes(cid)
                 stats_cache[cid] = epoch_stats(
                     times[s], None if amps is None else amps[s],
-                    None if ys is None else ys[s], epochs)
+                    None if ys is None else ys[s], epochs, duration)
             return stats_cache[cid]
 
         if n_ep > 1 and CLUSTER_COLUMNS:
@@ -416,7 +482,7 @@ class EpochDriftPlugin(IPlugin):
             if key in wave_cache:
                 return wave_cache[key]
             s = spikes(cid)
-            k = epoch_index(times[s], epochs)
+            k = epoch_index(times[s], epochs, duration)
             channel_ids = controller.get_best_channels(cid)
             rng = np.random.default_rng(cid)
             bunchs, means, ns = [], [], []
@@ -515,13 +581,14 @@ class EpochDriftPlugin(IPlugin):
 
             @sup.actions.add(menu="&Edit", name="split_by_epoch")
             def split_by_epoch():
-                """Split the selected unit into one cluster per drift epoch."""
+                """Split the selected unit into one cluster per drift epoch (spikes outside
+                every epoch, if any, become one more cluster)."""
                 cids = sup.selected
                 if len(cids) != 1:
                     logger.warning("Split by epoch: select exactly one cluster.")
                     return
                 s = spikes(cids[0])
-                k = epoch_index(times[s], epochs)
+                k = epoch_index(times[s], epochs, duration)
                 if len(np.unique(k)) < 2:
                     logger.warning("Split by epoch: all spikes are in one epoch.")
                     return
@@ -534,7 +601,7 @@ class EpochDriftPlugin(IPlugin):
                         logger.warning("Split off epoch: select exactly one cluster.")
                         return
                     s = spikes(cids[0])
-                    se = s[epoch_index(times[s], epochs) == e]
+                    se = s[epoch_index(times[s], epochs, duration) == e]
                     if len(se) == 0 or len(se) == len(s):
                         logger.warning("Split off e%d: nothing to split.", e)
                         return
@@ -549,5 +616,5 @@ class EpochDriftPlugin(IPlugin):
             def write_epochs():
                 """Write the current epochs to epochs.tsv beside the sort (edit it, then reopen phy)."""
                 p = dir_path / "epochs.tsv"
-                write_epochs_tsv(p, epochs)
+                write_epochs_tsv(p, epochs, sample_rate=float(model.sample_rate))
                 logger.info("epoch_drift: wrote %s", p)
