@@ -1,7 +1,8 @@
 """Tests for epoch_drift.
 
     python tests/test_epoch_drift.py                  # unit tests only
-    python tests/test_epoch_drift.py --gui KS_DIR      # + offscreen GUI check on a sort
+    python tests/test_epoch_drift.py --gui KS_DIR      # + GUI check on a sort (SC81's epochs)
+    python tests/test_epoch_drift.py --gui-gaps KS_DIR # + GUI check of an epochs.tsv with gaps
 
 The GUI check opens phy on KS_DIR, exercises the views and the split actions, undoes them,
 and closes without saving. It opens a real phy window (QtWebEngine crashes offscreen). Point it at a COPY of a sort: phy writes its .phy/ cache and
@@ -41,6 +42,51 @@ def test_tsv_roundtrip_and_override():
         E.write_epochs_tsv(Path(t) / "epochs.tsv", [(0, 10.5), (10.5, 30)])
         ep, src = E.load_epochs(t, duration=30)
         assert src == "epochs.tsv" and ep == [(0.0, 10.5), (10.5, 30.0)]
+
+
+def test_tsv_sample_columns_are_exact_and_preferred():
+    fs = 30000.0
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "epochs.tsv"
+        # start_s is deliberately wrong: the sample columns must win when fs is known.
+        p.write_text("start_s\tend_s\tlabel\tstart_sample\tend_sample\n"
+                     "0\t1.000\ta\t0\t30017\n9\t2.000\tb\t30017\t60000\n")
+        assert E.read_epochs_tsv(p, fs) == [(0.0, 30017 / fs), (30017 / fs, 2.0)]
+        # Without a rate, start_s/end_s are read, and here they overlap: rejected.
+        try:
+            E.read_epochs_tsv(p)
+            raise AssertionError("overlapping start_s/end_s accepted")
+        except ValueError:
+            pass
+        # params.py supplies the rate when load_epochs is not given one.
+        (Path(t) / "params.py").write_text("sample_rate = 30000.\nn_channels_dat = 4\n")
+        ep, _ = E.load_epochs(t, duration=2.0)
+        assert ep[0][1] == 30017 / fs
+        # A spike on the boundary sample belongs to the second epoch, one before it to the first.
+        assert E.epoch_index([30016 / fs, 30017 / fs], ep).tolist() == [0, 1]
+        E.write_epochs_tsv(p, ep, sample_rate=fs, labels=["a", "b"])
+        assert E.read_epochs_tsv(p, fs) == ep
+        assert "30017" in p.read_text()
+
+
+def test_tsv_gaps_allowed_overlaps_rejected():
+    with tempfile.TemporaryDirectory() as t:
+        p = Path(t) / "epochs.tsv"
+        E.write_epochs_tsv(p, [(10, 20), (30, 40)])
+        ep = E.read_epochs_tsv(p)
+        assert ep == [(10.0, 20.0), (30.0, 40.0)]
+        assert E.uncovered_s(ep, 50.0) == 30.0
+        idx = E.epoch_index([5, 15, 25, 35, 40, 45], ep, duration=50.0).tolist()
+        assert idx == [-1, 0, -1, 1, -1, -1], idx     # 40 is the start of the trailing gap
+        st = E.epoch_stats(np.array([5., 15, 25, 35]), None, None, ep, duration=50.0)
+        assert [s.n for s in st] == [1, 1]
+        for bad in ([(0, 20), (15, 40)], [(5, 5)]):
+            E.write_epochs_tsv(p, bad)
+            try:
+                E.read_epochs_tsv(p)
+            except ValueError:
+                continue
+            raise AssertionError(f"{bad} was accepted")
 
 
 def test_epoch_stats_match_histogram():
@@ -255,6 +301,128 @@ def gui_check(ks_dir):
     print("closed without saving; cluster files untouched. screenshots:", out)
 
 
+def _open_phy(ks):
+    """Open phy on ks with only this plugin; -> (controller, gui, app, select)."""
+    import time
+    from phy.apps.template import TemplateController
+    from phy.gui.qt import QApplication, create_app
+    from phylib.io.model import load_model
+    create_app()
+    c = TemplateController(model=load_model(ks / "params.py"), dir_path=ks,
+                           plugins=["EpochDriftPlugin"], plugin_dirs=[str(HERE.parent)],
+                           clear_state=True)
+    gui = c.create_gui()
+    gui.show()
+    app = QApplication.instance()
+    t0 = time.time()
+    while not c.supervisor.cluster_view.is_ready() and time.time() - t0 < 120:
+        app.processEvents()
+
+    def select(cid, timeout=60):
+        c.supervisor.select([cid])
+        t1 = time.time()
+        while c.supervisor.selected != [cid] and time.time() - t1 < timeout:
+            app.processEvents()
+        for _ in range(300):
+            app.processEvents()
+        assert c.supervisor.selected == [cid], c.supervisor.selected
+    return c, gui, app, select
+
+
+def gui_gap_check(ks_dir):
+    """On a sort whose epochs.tsv has sample columns and leaves gaps: every spike's epoch
+    matches an integer comparison of its sample with the boundaries, the views and table
+    show only the epochs, and Split by epoch gives the gap spikes a cluster of their own.
+    Closes without saving."""
+    import csv
+    from phy.gui.widgets import Barrier
+    ks = Path(ks_dir)
+    out = Path(tempfile.mkdtemp(prefix="epoch_drift_gaps_"))
+    stamp = {f: (ks / f).stat().st_mtime for f in ("cluster_group.tsv", "spike_clusters.npy")}
+    with open(ks / "epochs.tsv", newline="") as f:
+        rows = list(csv.DictReader(f, delimiter="\t"))
+    bounds = [(int(r["start_sample"]), int(r["end_sample"])) for r in rows]
+
+    c, gui, app, select = _open_phy(ks)
+    m, ed, sup = c.model, c.epoch_drift, c.supervisor
+    fs, duration = float(m.sample_rate), float(m.duration)
+    assert ed.epochs == [(a / fs, b / fs) for a, b in bounds], ed.epochs
+    print(f"  epochs from epochs.tsv, exact: {bounds}")
+
+    # Every spike, by integer sample comparison vs the plugin's epoch_index on seconds.
+    ss = np.asarray(m.spike_samples, np.int64)
+    want = np.full(ss.shape, -1)
+    for k, (a, b) in enumerate(bounds):
+        want[(ss >= a) & (ss < b)] = k
+    got = E.epoch_index(m.spike_times, ed.epochs, duration)
+    assert np.array_equal(got, want), int((got != want).sum())
+    print(f"  {ss.size} spikes: epoch_index == integer sample test; "
+          f"{int((want < 0).sum())} spikes outside every epoch")
+    v = next(v for v in gui.views if v.__class__.__name__ == "EpochWaveformView")
+    assert "outside any epoch" in v.ex_status, v.ex_status
+    print(f"  status bar: {v.ex_status}")
+
+    # A good unit with spikes in a gap and in at least two epochs.
+    spc = sup.clustering.spikes_per_cluster
+    good = [cid for cid in sup.clustering.cluster_ids
+            if sup.cluster_meta.get("group", cid) == "good"]
+
+    def score(cid):
+        k = want[spc[cid]]
+        n_in = [(k == e).sum() for e in range(len(bounds))]
+        ok = sum(n >= E.MIN_SPIKES for n in n_in) >= 2 and (k < 0).sum() >= E.MIN_SPIKES
+        return (k < 0).sum() if ok else -1
+    # The unit with the most gap spikes, among those small enough to split quickly (phy
+    # redraws every view for the new pieces, reading their waveforms from the raw data).
+    small = [cid for cid in good if len(spc[cid]) <= 20000] or good
+    cid = max(small, key=score)
+    assert score(cid) > 0, "no good unit with spikes in a gap and in two epochs"
+    k = want[spc[cid]]
+    select(cid)
+    st = ed.stats(cid)
+    assert [s.n for s in st] == [int((k == e).sum()) for e in range(len(bounds))]
+    v.cluster_ids = [cid]
+    assert len(v.get_clusters_data()) == len(bounds)
+    tab = ed.table
+    b = Barrier()
+    tab.eval_js("table.items.map(i => i.values().id)", b("ids"))
+    b.wait()
+    assert sorted(b.result("ids")[0][0]) == [cid * 100 + e for e in range(len(bounds))]
+    print(f"  unit {cid}: per epoch n {[s.n for s in st]}, {int((k < 0).sum())} in gaps "
+          f"(left out of stats, waveforms and table)")
+    assert gui.grab().save(str(out / f"gui_unit{cid}.png"))
+    render(v.get_clusters_data(), out / f"EpochWaveformView_unit{cid}.png", f"unit {cid}")
+
+    before = set(sup.clustering.cluster_ids)
+    sup.actions.run("split_by_epoch")
+    import time
+    t0 = time.time()
+    while set(sup.clustering.cluster_ids) == before and time.time() - t0 < 300:
+        app.processEvents()
+    new = sorted(set(sup.clustering.cluster_ids) - before)
+    # Let phy select the pieces and finish redrawing every view before undoing: an undo
+    # while the views are still loading the pieces' waveforms crashed Qt (0xC0000409).
+    t0 = time.time()
+    while sorted(sup.selected) != new and time.time() - t0 < 60:
+        app.processEvents()
+    sup.block()
+    for _ in range(1000):
+        app.processEvents()
+    pieces = {n: set(np.unique(want[spc[n]]).tolist()) for n in new}
+    assert len(new) == len(np.unique(k)) and all(len(p) == 1 for p in pieces.values()), pieces
+    assert {-1} in pieces.values()
+    print(f"  split by epoch: {cid} -> {len(new)} clusters, one per epoch plus one for the gaps")
+    sup.undo()
+    sup.block()
+    assert set(sup.clustering.cluster_ids) == before
+    print("  undo restored it", flush=True)
+    sup._is_dirty = False
+    gui.close()
+    for f, t in stamp.items():
+        assert (ks / f).stat().st_mtime == t, f"{f} was modified"
+    print("closed without saving; cluster files untouched. screenshots:", out)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_") and fn.__code__.co_argcount == 0:
@@ -265,3 +433,5 @@ if __name__ == "__main__":
         test_sc81_ops(ks_dir)
         print("ok  test_sc81_ops")
         gui_check(ks_dir)
+    if "--gui-gaps" in sys.argv:
+        gui_gap_check(sys.argv[sys.argv.index("--gui-gaps") + 1])

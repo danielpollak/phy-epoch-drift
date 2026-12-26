@@ -2,7 +2,7 @@
 
 A long recording sorted as one Kilosort run is often several drift epochs, separated by probe movements such as a new day or a re-insertion. A unit can be clean for most of the session and fall apart in one epoch. Phy's whole-session waveform hides that, so the unit gets labelled MUA or noise, or labelled good with a bad stretch included.
 
-This plugin splits the session at the steps in Kilosort's own drift estimate and shows every unit per epoch.
+This plugin splits the session into epochs and shows every unit per epoch. The epochs come from a file you write, or from the steps in Kilosort's own drift estimate.
 
 ## What it adds
 
@@ -20,6 +20,7 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 - **Layout:** epochs sit side by side; `o` overlays them.
 - **Waveform type:** individual spikes by default; `w` or `m` switches to the per-epoch means and back.
 - **Data:** up to 100 spikes per epoch, read from the raw data with phy's current filter.
+  - On wideband recordings (Neuropixels 2.0), phy's filtering makes the snippet edges flare. Enable the `padded_waveforms` plugin alongside this one, and these waveforms use its filtering instead.
 
 **Keyboard shortcuts.** EpochWaveformView uses the same keys as WaveformView (`o`, `w`, `m`, ctrl+arrows, ...). Qt cannot give two views one key, so the keys go to whichever of the two you clicked in last. WaveformView has them when phy opens. Clicking a waveform view hands it the keys: plain clicks pass through to phy as usual.
 
@@ -29,10 +30,10 @@ This plugin splits the session at the steps in Kilosort's own drift estimate and
 |---|---|
 | `n_spikes`, `fr`, `amp`, `dy` | as in the ClusterView columns above |
 | `ptp` | peak-to-peak of that epoch's mean waveform on the unit's best channel (raw units) |
-| `wfcorr` | that epoch's mean waveform correlated with the whole-session mean. It measures shape only, so read it next to `ptp` |
+| `wfcorr` | that epoch's mean waveform correlated with the mean over all epochs. It measures shape only, so read it next to `ptp` |
 
 **Edit menu actions** (undoable with Ctrl+Z):
-- **Split by epoch:** one cluster per epoch.
+- **Split by epoch:** one cluster per epoch, plus one for any spikes outside every epoch.
 - **Split off epoch eK:** detach one epoch into its own cluster.
 - **Write epochs.tsv:** see Epochs below.
 
@@ -40,17 +41,49 @@ After a split, the new pieces are selected, so they're highlighted in ClusterVie
 
 ## Epochs
 
-1. **If the sort folder has `epochs.tsv`** (tab-separated `start_s`, `end_s`, `label`), those epochs are used.
-2. **Otherwise**, the plugin reads `ops.npy`, averages `dshift` over blocks, and cuts wherever the drift jumps by at least `STEP_UM` (10 µm) between consecutive batches.
+The plugin takes its epochs from the first of these that exists:
+
+1. **`epochs.tsv` in the sort folder.** You decide the epochs. See the file format below.
+2. **Kilosort's drift estimate.** The plugin reads `ops.npy`, averages `dshift` over blocks, and cuts wherever the drift jumps by at least `STEP_UM` (10 µm) between consecutive batches.
    - Epochs shorter than `MIN_EPOCH_S` (60 s) are merged into a neighbour.
    - Both constants are at the top of `epoch_drift.py`.
-3. **With no drift estimate**, the whole recording is one epoch.
+   - These cuts fall on Kilosort batch edges (2 s apart by default), not on the exact sample where the probe moved. That is close enough to look at a sort. To curate against boundaries you trust, write an `epochs.tsv`.
+3. **No drift estimate:** the whole recording is one epoch.
 
-Phy's status bar for EpochWaveformView names the source of the epochs. The epochs are also logged to the console.
+Phy's status bar for EpochWaveformView names the source of the epochs, and how much of the recording lies outside every epoch. The epochs are also logged to the console.
 
 **Example (SC81):** 3 epochs, 0–1632 s, 1632–3122 s and 3122–3630 s. They come from drift steps of 60 µm and 18 µm, which are the recording-day boundaries. The next-largest steps are 4 µm.
 
 **Nothing is written into the sort folder** unless you choose Edit > Write epochs.tsv. That action writes the current epochs there, so you can edit the boundaries and reopen phy.
+
+### `epochs.tsv`
+
+A tab-separated file with a header row and one row per epoch:
+
+| column | required | meaning |
+|---|---|---|
+| `start_s`, `end_s` | yes | epoch start and end, in seconds from the start of the sorted recording |
+| `label` | yes | any text; for your own reference |
+| `start_sample`, `end_sample` | no | the same boundaries as sample indices into the sorted binary. **When present, these are used instead of the seconds** |
+
+```
+start_s	end_s	label	start_sample	end_sample
+0.000000	1632.004133	day1	0	48960124
+1632.004133	3122.517600	day2	48960124	93675528
+```
+
+**Epochs are half-open, [start, end).** A spike on the start sample is in the epoch; a spike on the end sample is not. So one epoch's `end` is the next epoch's `start`.
+
+**Give samples when an epoch boundary is a join between recordings.** Several recordings concatenated into one binary rarely join on a whole second, and a drifted spike near the join belongs on its own side of it. Sample columns put the boundary on the exact join. The plugin divides them by `sample_rate` from `params.py`, the same way phy turns spike samples into seconds, so a boundary and a spike on the same sample always compare equal. With seconds alone, the boundary is only as exact as the decimals you write.
+
+**The epochs don't have to cover the whole recording.** Leave out any stretch you don't want to curate: a calibration block, a stimulus you won't analyse, a stretch where the probe was still settling. Spikes in those stretches belong to no epoch:
+- the per-epoch columns, EpochWaveformView and EpochTable leave them out;
+- Split by epoch puts them in one more cluster of their own;
+- phy's own views (WaveformView, AmplitudeView, FeatureView, correlograms) still show every spike, as before.
+
+**Epochs may not overlap,** and each must end after it starts. If `epochs.tsv` breaks either rule, phy logs a warning that names the offending epochs and opens without the plugin. Rows may come in any order; they are sorted by start.
+
+**Older files** with only `start_s`, `end_s` and `label` still work unchanged. Edit > Write epochs.tsv now writes the sample columns too, and six decimals of seconds.
 
 ## Does it help? Four recordings, before and after
 
